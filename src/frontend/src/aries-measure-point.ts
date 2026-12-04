@@ -121,14 +121,14 @@ export function installAriesMeasurePoint(): void {
     #open{display:block;margin-left:auto;}
     #open[hidden],form[hidden],ul[hidden]{display:none;}
     form{background:#09192d;border:1px solid #52779b;border-radius:10px;padding:11px;
-         width:min(358px,calc(100vw - 28px));max-height:69vh;overflow:auto;box-shadow:0 6px 28px #0008}
+         width:min(358px,calc(100vw - 28px));max-height:min(69vh,max(138px,calc(var(--measure-vh,100vh) - 70px)));overflow:auto;box-shadow:0 6px 28px #0008}
     .row{display:flex;align-items:center;gap:6px;}
     .heading{display:flex;align-items:center;justify-content:space-between;gap:8px;}
     label{display:block;margin:7px 0 5px;font-weight:600}
     #query{color:#f4f9ff;background:#0c253d;min-width:0;flex:1;font-size:16px;min-height:42px;}
     p{margin:7px 0;overflow-wrap:anywhere;}
     #board,#status{font-size:12px;color:#a9c9e2;}
-    ul{list-style:none;padding:0;margin:7px 0 0;max-height:min(40vh,320px);overflow:auto;overscroll-behavior:contain}
+    ul{list-style:none;padding:0;margin:7px 0 0;max-height:min(40vh,320px,max(72px,calc(var(--measure-vh,100vh) - 178px)));overflow:auto;overscroll-behavior:contain}
     li{display:flex;align-items:center;gap:7px;min-height:48px;padding:6px 8px;margin:3px 0;
        background:#102d48;border:1px solid #305372;border-radius:8px;cursor:pointer;}
     li:hover,li[aria-selected=true]{border-color:#76d3ef;background:#184664;}
@@ -221,8 +221,18 @@ export function installAriesMeasurePoint(): void {
       status.textContent=raw?'Bo đã đổi. Gõ để tìm trên bo mới.':EMPTY;
     } else if(!form.hidden && indexedBoard && indexedBoard!==boardStore.board) renderSuggestions();
   }
+  function updateViewport() {
+    // On Android/iOS the soft keyboard can shrink only the visual viewport.
+    // Keep the dropdown above it, without interpreting pinch zoom as typing.
+    const v=window.visualViewport;
+    const measured=v && v.scale<=1.02 ? v : null;
+    const keyboard=measured ? Math.max(0,window.innerHeight-measured.height-measured.offsetTop) : 0;
+    holder.style.bottom=!form.hidden && keyboard>0 ? (keyboard+8)+'px' : '54px';
+    holder.style.setProperty('--measure-vh',(measured?.height??window.innerHeight)+'px');
+  }
   function setOpen(value:boolean) {
     form.hidden=!value;open.hidden=value;open.setAttribute('aria-expanded',String(value));
+    updateViewport();
     if(value){updateBoard();renderSuggestions();if(scopedBoard)input.focus();}
     else {clearSuggestions();open.focus();}
   }
@@ -279,5 +289,7 @@ export function installAriesMeasurePoint(): void {
     else if(!exact.length && hits.length===1)pick(hits[0]);
     else if(hits.length)status.textContent='Chọn một gợi ý để tránh nhầm linh kiện với net.';
   };
-  boardStore.subscribe(updateBoard);updateBoard();
+  window.visualViewport?.addEventListener('resize',updateViewport);
+  window.visualViewport?.addEventListener('scroll',updateViewport);
+  boardStore.subscribe(updateBoard);updateBoard();updateViewport();
 }
