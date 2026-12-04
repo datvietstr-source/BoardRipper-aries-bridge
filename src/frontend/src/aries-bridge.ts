@@ -5,6 +5,8 @@
  * The receiver must be deployed separately before HTTPS pairing works.
  */
 import { boardStore } from './store/board-store';
+import type { BoardData } from './parsers/types';
+import { measurementBoardFingerprint, rememberMeasurementBoard } from './aries-board-identity';
 
 const RECEIVER = 'https://tro-ly-phan-cung-ai-mcp.onrender.com';
 const SESSION_TTL_MS = 600_000;
@@ -16,9 +18,9 @@ type BridgeRecord = {
   side: 'TOP' | 'BOTTOM' | 'UNKNOWN';
   source: 'boardripper-lite-user-selection';
 };
-type Pairing = { session_token: string; expires_seconds: number; board_context?: boolean };
+type Pairing = { session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean };
 type ActiveBoard = { id: string; file_name: string; revision: string | null };
-type Snapshot = { board: ActiveBoard | null; selection: BridgeRecord | null };
+type Snapshot = { board: ActiveBoard | null; selection: BridgeRecord | null; raw: BoardData | null; tabId: number | null };
 
 function getBoard(): ActiveBoard | null {
   const tab = boardStore.activeTab;
@@ -94,7 +96,7 @@ export function installAriesBridge(): void {
   heading.textContent = 'Aries · Pin / Net Bridge';
   panel.appendChild(heading);
   const description = document.createElement('p');
-  description.textContent = 'Sau khi kết nối, chia sẻ tên file đang mở, revision nếu đọc được và chân/net đã chọn. Không gửi nội dung file.';
+  description.textContent = 'Sau khi kết nối, chia sẻ tên file, revision nếu có, dấu nhận diện bo và chân/net đã chọn. Không gửi nội dung file.';
   description.style.fontSize = '12px';
   panel.appendChild(description);
   const active = document.createElement('div');
@@ -142,11 +144,13 @@ export function installAriesBridge(): void {
   let expiry = 0;
   let lastKey = '';
   let boardAware = false;
+  let measureLinks = false;
+  let lastRaw: BoardData | null = null;
   let sending = false;
   let queued: Snapshot | undefined;
   const snapshot = (): Snapshot => {
     const board = getBoard();
-    return { board, selection: board ? getSelected() : null };
+    return { board, selection: board ? getSelected() : null, raw: boardStore.rawBoard, tabId: boardStore.activeTabId };
   };
   const show = () => {
     const state = snapshot();
@@ -157,8 +161,9 @@ export function installAriesBridge(): void {
     selected.textContent = record
       ? `${record.component} · ${record.pin} · ${record.net} · ${record.side}`
       : 'Chưa chọn chân hợp lệ';
-    const key = JSON.stringify(state);
-    if (lastKey === key) return;
+    const key = JSON.stringify([board, record]);
+    if (lastKey === key && lastRaw === state.raw) return;
+    lastRaw = state.raw;
     lastKey = key;
     if (pairedToken && Date.now() < expiry) void send(state);
   };
@@ -177,8 +182,19 @@ export function installAriesBridge(): void {
         const sentToken: string = pairedToken;
         queued = undefined;
         try {
+          const signature = measureLinks && current.raw ? await measurementBoardFingerprint(current.raw) : null;
+          if (sentToken !== pairedToken || Date.now() >= expiry) continue;
+          // Coalesce selections made while hashing; never publish a superseded board.
+          if (queued) continue;
+          const entry = current.tabId === boardStore.activeTabId
+            ? boardStore.openBoardEntries().find(e => e.active) : undefined;
+          if (signature && entry && current.raw && current.raw === boardStore.rawBoard) {
+            rememberMeasurementBoard(signature, { ...entry, revisionIndex: current.raw.activeRevision ?? null });
+          }
+          const board = current.board && signature
+            ? { ...current.board, fingerprint: signature } : current.board;
           await postJson('/bridge/selection', { session_token: sentToken,
-            selection: current.selection, ...(boardAware ? { board: current.board } : {}) });
+            selection: current.selection, ...(boardAware ? { board } : {}) });
           if (pairedToken === sentToken) {
             status.textContent = current.selection
               ? `Đã gửi: ${current.selection.component} / ${current.selection.pin} / ${current.selection.net}`
@@ -215,6 +231,7 @@ export function installAriesBridge(): void {
         throw new Error('Dữ liệu phiên không hợp lệ');
       queued = undefined;
       boardAware = data.board_context === true;
+      measureLinks = boardAware && data.measurement_links === true;
       pairedToken = data.session_token;
       expiry = Date.now() + Math.min(data.expires_seconds * 1000, SESSION_TTL_MS);
       token.textContent = 'Mã phiên: ' + pairedToken;

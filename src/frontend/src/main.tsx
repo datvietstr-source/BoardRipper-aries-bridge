@@ -17,6 +17,7 @@ import { applyDocumentLanguage } from './i18n';
 import { installAriesBridge } from './aries-bridge';
 import { installAriesFileHandoff } from './aries-file-handoff';
 import { installAriesMeasurePoint } from './aries-measure-point';
+import { installAriesMeasureLink } from './aries-measure-link';
 // The boot gate in index.html has already written its message into #root when
 // this is set; mounting would paint the app over it and then fail somewhere
 // deeper. Nothing below this line runs on an unsupported browser.
@@ -31,6 +32,7 @@ if (!window.__brUnsupported) {
 installAriesBridge();
   installAriesFileHandoff();
   installAriesMeasurePoint();
+  installAriesMeasureLink();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <RootErrorBoundary>
