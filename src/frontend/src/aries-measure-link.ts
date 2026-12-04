@@ -13,7 +13,12 @@ export interface MeasurementLink {
 }
 
 function field(value: string, limit: number): boolean {
-  return value.length <= limit && !/[\x00-\x1f\x7f]/.test(value);
+  if (value.length > limit) return false;
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    if (code < 32 || code === 127) return false;
+  }
+  return true;
 }
 
 export function parseMeasurementLink(hash: string): MeasurementLink | null {
