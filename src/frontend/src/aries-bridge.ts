@@ -1,0 +1,204 @@
+/**
+ * Aries BoardRipper Lite Bridge v2.1
+ * Always-on local pin/net bridge; auto-transfer only after explicit MCP pairing.
+ * Verified against BoardRipper's boardStore + parsers/types.ts (2026-12-04).
+ * The receiver must be deployed separately before HTTPS pairing works.
+ */
+import { boardStore } from './store/board-store';
+
+const RECEIVER = 'https://tro-ly-phan-cung-ai-mcp.onrender.com';
+const SESSION_TTL_MS = 600_000;
+
+type BridgeRecord = {
+  component: string;
+  pin: string;
+  net: string;
+  side: 'TOP' | 'BOTTOM' | 'UNKNOWN';
+  source: 'boardripper-lite-user-selection';
+};
+type Pairing = { session_token: string; expires_seconds: number };
+
+function getSelected(): BridgeRecord | null {
+  const board = boardStore.board;
+  const selection = boardStore.selection;
+  if (!board || selection.partIndex == null || selection.pinIndex == null) return null;
+  const part = board.parts[selection.partIndex];
+  const pin = part?.pins[selection.pinIndex];
+  if (!part || !pin || !part.name || !pin.net) return null;
+  const pinId = String(pin.number || pin.name || '').trim();
+  if (!pinId) return null;
+  return {
+    component: part.name.trim(),
+    pin: pinId,
+    net: pin.net.trim(),
+    side: pin.side === 'top' ? 'TOP' : pin.side === 'bottom' ? 'BOTTOM' : 'UNKNOWN',
+    source: 'boardripper-lite-user-selection'
+  };
+}
+
+async function postJson(path: string, payload: object): Promise<any> {
+  const response = await fetch(RECEIVER + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    credentials: 'omit',
+    cache: 'no-store'
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`${path}: HTTP ${response.status} ${text.slice(0, 100)}`);
+  return JSON.parse(text);
+}
+
+export function installAriesBridge(): void {
+  if (document.getElementById('aries-bridge-root')) return;
+
+  const holder = document.createElement('div');
+  holder.id = 'aries-bridge-root';
+  holder.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483000;font-family:system-ui,sans-serif;color:#fff;';
+  const shadow = holder.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = `
+    button {cursor:pointer;border:1px solid #5377ae;background:#0c3161;color:white;
+      border-radius:9px;padding:9px;font-size:13px;}
+    button:disabled {opacity:.5}
+    #panel {background:#09192d;border:1px solid #2e6899;padding:12px;border-radius:12px;
+      width:min(300px,calc(100vw - 40px));box-shadow:0 4px 20px #0009;}
+    .line {display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+    #state {font-size:12px;white-space:pre-wrap;word-break:break-word;margin-top:8px;}
+    #selected {font-size:13px;word-break:break-word;}
+    #token {font-size:11px;word-break:break-all;}
+    #open {background:#0e5488;}
+    label {font-size:12px;}
+  `;
+  shadow.appendChild(style);
+  const openBtn = document.createElement('button');
+  openBtn.id = 'open';
+  openBtn.textContent = 'Aries Bridge';
+  shadow.appendChild(openBtn);
+  const panel = document.createElement('div');
+  panel.id = 'panel';
+  panel.hidden = true;
+  shadow.appendChild(panel);
+  const heading = document.createElement('strong');
+  heading.textContent = 'Aries · Pin / Net Bridge';
+  panel.appendChild(heading);
+  const description = document.createElement('p');
+  description.textContent = 'Chỉ chia sẻ linh kiện, chân và net đã chọn. Không tải file Boardview.';
+  description.style.fontSize = '12px';
+  panel.appendChild(description);
+  const selected = document.createElement('div');
+  selected.id = 'selected';
+  selected.textContent = 'Chưa chọn chân';
+  panel.appendChild(selected);
+  const controls = document.createElement('div');
+  controls.className = 'line';
+  panel.appendChild(controls);
+  const copyBtn = document.createElement('button');
+  copyBtn.textContent = 'Sao chép chân/net';
+  controls.appendChild(copyBtn);
+  const pairBtn = document.createElement('button');
+  pairBtn.textContent = 'Kết nối MCP';
+  controls.appendChild(pairBtn);
+  const sendBtn = document.createElement('button');
+  sendBtn.textContent = 'Gửi chân đã chọn';
+  controls.appendChild(sendBtn);
+  const token = document.createElement('div');
+  token.id = 'token';
+  panel.appendChild(token);
+  const tokenCopyBtn = document.createElement('button');
+  tokenCopyBtn.textContent = 'Sao chép mã phiên';
+  tokenCopyBtn.hidden = true;
+  panel.appendChild(tokenCopyBtn);
+  const alwaysOnNote = document.createElement('p');
+  alwaysOnNote.style.fontSize = '12px';
+  alwaysOnNote.textContent = 'Bridge luôn bật. Tự gửi chân/net sau khi bạn nhấn Kết nối MCP và phiên còn hiệu lực.';
+  panel.appendChild(alwaysOnNote);
+  const status = document.createElement('div');
+  status.id = 'state';
+  status.setAttribute('role', 'status');
+  status.textContent = 'Chưa kết nối. Có thể sao chép dữ liệu trực tiếp.';
+  panel.appendChild(status);
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = 'Đóng';
+  closeBtn.style.marginTop = '8px';
+  panel.appendChild(closeBtn);
+  document.body.appendChild(holder);
+
+  let pairedToken: string | null = null;
+  let expiry = 0;
+  let lastKey = '';
+  let sending = false;
+  const show = () => {
+    const record = getSelected();
+    selected.textContent = record
+      ? `${record.component} · ${record.pin} · ${record.net} · ${record.side}`
+      : 'Chưa chọn chân hợp lệ';
+    const tab = boardStore.activeTab;
+    const s = boardStore.selection;
+    const key = `${tab?.id ?? ''}:${s.partIndex ?? ''}:${s.pinIndex ?? ''}:${record?.net ?? ''}`;
+    const changed = key !== lastKey;
+    lastKey = key;
+    if (changed && record && pairedToken && Date.now() < expiry) {
+      void send(record);
+    }
+  };
+  const send = async (record: BridgeRecord) => {
+    if (!pairedToken || Date.now() >= expiry) {
+      status.textContent = 'Phiên chưa mở hoặc hết hạn; nhấn Kết nối MCP.';
+      return;
+    }
+    if (sending) return;
+    sending = true;
+    try {
+      await postJson('/bridge/selection', { session_token: pairedToken, selection: record });
+      status.textContent = `Đã gửi: ${record.component} / ${record.pin} / ${record.net}`;
+    } catch (e) {
+      status.textContent = `Gửi thất bại: ${String(e)}. Kiểm tra Bridge Receiver và CORS.`;
+    } finally {
+      sending = false;
+    }
+  };
+
+  openBtn.onclick = () => { panel.hidden = !panel.hidden; show(); };
+  closeBtn.onclick = () => { panel.hidden = true; };
+  copyBtn.onclick = async () => {
+    const record = getSelected();
+    if (!record) { status.textContent = 'Hãy chọn một chân có net trước.'; return; }
+    try {
+      await navigator.clipboard.writeText(
+        `${record.component} | ${record.pin} | ${record.net} | ${record.side}`
+      );
+      status.textContent = 'Đã sao chép: ' + record.component + ' / ' + record.pin + ' / ' + record.net;
+    } catch (e) {
+      status.textContent = 'Trình duyệt không cho sao chép: ' + String(e);
+    }
+  };
+  pairBtn.onclick = async () => {
+    try {
+      const data = await postJson('/bridge/session', {}) as Pairing;
+      if (!data.session_token || typeof data.expires_seconds !== 'number')
+        throw new Error('Dữ liệu phiên không hợp lệ');
+      pairedToken = data.session_token;
+      expiry = Date.now() + Math.min(data.expires_seconds * 1000, SESSION_TTL_MS);
+      token.textContent = 'Mã phiên: ' + pairedToken;
+      tokenCopyBtn.hidden = false;
+      status.textContent = 'Đã kết nối: Bridge tự gửi khi chọn chân mới. Mã phiên là bí mật.';
+    } catch (e) {
+      status.textContent = 'Chưa kết nối MCP: ' + String(e) +
+        '. Cần triển khai Bridge Receiver lên Render trước.';
+    }
+  };
+  tokenCopyBtn.onclick = async () => {
+    if (pairedToken) {
+      try { await navigator.clipboard.writeText(pairedToken); status.textContent = 'Đã sao chép mã phiên.'; }
+      catch(e) { status.textContent = 'Không sao chép được mã phiên: ' + String(e); }
+    }
+  };
+  sendBtn.onclick = () => {
+    const record = getSelected();
+    if (!record) { status.textContent = 'Hãy chọn một chân có net trước.'; return; }
+    void send(record);
+  };
+  boardStore.subscribe(show);
+  show();
+}
