@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { readSession, clearSession, restoreSession, type SavedSession } from '../store/session-store';
 import { useT } from '../i18n/react';
+import { parseMeasurementLink } from '../aries-measure-link';
 
 /** Boot prompt: if a previous session's boards/PDFs were open, ask whether to
  *  reopen or discard. Never auto-restores — so a board that hung the app last
@@ -10,6 +11,9 @@ export function SessionRestorePrompt() {
   const t = useT();
   // Read once at mount: a non-empty saved session means we should ask.
   const [session, setSession] = useState<SavedSession | null>(() => {
+    // A verified-format Aries link explicitly asks to reopen one target only.
+    // Do not cover it with a competing whole-session restore dialog.
+    if (parseMeasurementLink(window.location.hash)) return null;
     const s = readSession();
     return s && s.entries.length > 0 ? s : null;
   });

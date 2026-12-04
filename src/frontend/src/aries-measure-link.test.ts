@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('./store/board-store', () => ({ boardStore: {} }));
 vi.mock('./store/dockview-api', () => ({}));
+vi.mock('./store/session-store', () => ({ readSession: () => null }));
 import { identifyMeasurementTarget, parseMeasurementLink } from './aries-measure-link';
 import { measurementBoardFingerprint } from './aries-board-identity';
 import type { BoardData, Part, Pin } from './parsers/types';
@@ -33,6 +34,16 @@ describe('measurement link', () => {
     expect(identifyMeasurementTarget(board([R1,TP1]),view())).toMatchObject({kind:'point',point:{component:'TP1'}});
     expect(identifyMeasurementTarget(board([R1,TP1,{...TP1,name:'TP2'}]),view())).toEqual({kind:'net',net:'PCH_PWROK',count:3});
     expect(identifyMeasurementTarget(board([R1]), view())).toMatchObject({kind:'net'});
+  });
+  it('anchors net-only links to verified two-lead resistor pads, not a chipset ball', () => {
+    const pad = {minX:90,minY:190,maxX:110,maxY:210};
+    const nr149 = getPart('NR149',[{...getPin('PCH_PWROK','2'),padBounds:pad},getPin('VCC','1')]);
+    const nr150 = getPart('NR150',[{...getPin('PCH_PWROK','1'),padBounds:pad},getPin('GND','2')]);
+    const pch = getPart('PCH',[{...getPin('PCH_PWROK','1174'),padBounds:pad},getPin('VCC','1')]);
+    expect(identifyMeasurementTarget(board([pch,nr150,nr149]),view())).toMatchObject(
+      {kind:'point',point:{component:'NR149',label:'2',pin:{net:'PCH_PWROK'}}});
+    const shorted = getPart('R12',[{...getPin('PCH_PWROK','1'),padBounds:pad},getPin('PCH_PWROK','2')]);
+    expect(identifyMeasurementTarget(board([pch,shorted]),view())).toMatchObject({kind:'net'});
   });
   it('does not alias a target or choose the other leg of a resistor', () => {
     const b=board([R1]);

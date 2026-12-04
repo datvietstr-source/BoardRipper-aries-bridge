@@ -3,6 +3,7 @@ import { resolveMeasurePoint } from './aries-measure-point';
 import { boardStore } from './store/board-store';
 import { boardPanelId, ensureBoardPanel, getDockviewApi } from './store/dockview-api';
 import type { BoardData } from './parsers/types';
+import { readSession } from './store/session-store';
 
 export interface MeasurementLink {
   signature: string;
@@ -66,7 +67,22 @@ export function identifyMeasurementTarget(board: Pick<BoardData, 'parts' | 'nets
     const point = resolveMeasurePoint(board.parts, part.name, pin.number.trim() || pin.name.trim(), net);
     if (point.kind === 'ok') return { kind: 'point', point } as const;
   }
-  // Do not guess which resistor/pad is safe to probe. Display the verified net instead.
+  if (testPads.length === 0) {
+    // Choose only verified, addressable pads on two-lead resistors. Never
+    // substitute an IC ball, the opposite leg, or a component on another net.
+    const resistorPads = pins.flatMap(({ part, pin }) => {
+      if (!/^(?:R|NR|PR)[_.-]?\d+[A-Z]?$/.test(part.name.trim().toUpperCase()) ||
+          part.pins.length !== 2 || (part.type !== 'smd' && part.type !== 'throughhole') ||
+          part.pins.filter(p => p.net === net).length !== 1) return [];
+      const pad = pin.padBounds;
+      const area = pad ? (pad.maxX-pad.minX)*(pad.maxY-pad.minY) : 0;
+      if (!Number.isFinite(area) || area <= 0) return [];
+      const point = resolveMeasurePoint(board.parts, part.name, pin.number.trim() || pin.name.trim(), net);
+      return point.kind === 'ok' ? [{ point, area }] : [];
+    }).sort((a,b) => b.area - a.area || a.point.component.localeCompare(b.point.component, 'en', { numeric: true }));
+    if (resistorPads.length) return { kind: 'point', point: resistorPads[0].point } as const;
+  }
+  // If no exposed pad is sufficiently identified, display only the verified net.
   return { kind: 'net', net, count: pins.length } as const;
 }
 
@@ -78,6 +94,46 @@ export function installAriesMeasureLink(): void {
   let rerun = false;
   let warning = '';
   let attempts = 0;
+  let pendingPanel: HTMLDivElement | null = null;
+
+  function hidePending() {
+    pendingPanel?.remove();
+    pendingPanel = null;
+  }
+
+  function showPending(target: MeasurementLink) {
+    if (pendingPanel) return;
+    const box = document.createElement('div');
+    box.id = 'aries-measure-pending';
+    box.style.cssText = 'position:fixed;top:56px;left:12px;right:12px;margin:auto;max-width:520px;z-index:2147482998;padding:12px;background:#09192d;color:white;border:1px solid #52779b;border-radius:10px;font:14px system-ui';
+    const label = document.createElement('p');
+    label.setAttribute('role','status');
+    label.style.cssText = 'margin:0 0 8px;overflow-wrap:anywhere';
+    label.textContent = `Link đang chờ bo “${target.fileName}”. Chọn đúng file ngay ở đây; BoardRipper sẽ tự tô sau khi xác minh.`;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.hidden = true;
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.textContent = 'Chọn file bo';
+    open.onclick = () => input.click();
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.textContent = 'Bỏ yêu cầu';
+    stop.style.marginLeft = '8px';
+    stop.onclick = () => { request = null; hidePending(); };
+    input.onchange = async () => {
+      const selected = input.files?.[0];
+      input.value = '';
+      if (!selected) return;
+      open.disabled = true;
+      try { await boardStore.loadFile(selected); await run(); }
+      finally { open.disabled = false; }
+    };
+    box.append(label,input,open,stop);
+    document.body.append(box);
+    pendingPanel = box;
+  }
 
   function notifyOnce(text: string, type: 'info' | 'error') {
     if (warning === text) return;
@@ -88,6 +144,7 @@ export function installAriesMeasureLink(): void {
   function readInput() {
     if (lastHash === location.hash) return;
     lastHash = location.hash;
+    hidePending();
     request = parseMeasurementLink(lastHash);
     cacheTried = false;
     attempts = 0;
@@ -104,23 +161,28 @@ export function installAriesMeasureLink(): void {
     if (!target) return;
     busy = true;
     try {
-      let tabs = boardStore.tabs.filter(t => t.fileName === target.fileName && t.board);
-      if (!tabs.length && !cacheTried) {
+      let tabs = boardStore.tabs.filter(t => t.board);
+      if (!tabs.some(t => t.fileName === target.fileName) && !cacheTried) {
         cacheTried = true;
-        const cached = recallMeasurementBoard(target.signature);
-        if (cached?.fileName === target.fileName) {
+        const prior = readSession()?.entries.filter(e => e.kind === 'board' && e.fileName === target.fileName);
+        const cached = recallMeasurementBoard(target.signature) ??
+          (prior?.length === 1 ? { ...prior[0], revisionIndex: null } : undefined);
+        if (cached?.fileSize) {
           // Session cache is optional. Never upload an unopened file.
           await boardStore.loadFromCache(cached.fileName, cached.fileSize, cached.fileLastModified);
-          if (target !== request) return;
-          const restored = boardStore.tabs.find(t => t.fileName === target.fileName && t.board);
+          if (target !== request || location.hash !== lastHash) return;
+          const restored = boardStore.tabs.find(t => t.fileName === cached.fileName && t.board);
           if (restored && cached.revisionIndex !== null &&
               restored.board?.activeRevision !== cached.revisionIndex) {
             boardStore.switchTab(restored.id);
             boardStore.setActiveRevision(cached.revisionIndex);
           }
-          tabs = boardStore.tabs.filter(t => t.fileName === target.fileName && t.board);
+          tabs = boardStore.tabs.filter(t => t.board);
         }
       }
+      // Identical electrical data may have a different filename after Android
+      // downloads or renames it. A name is a cache hint, never a security check.
+      tabs.sort((a,b) => Number(b.fileName === target.fileName) - Number(a.fileName === target.fileName));
       for (const tab of tabs) {
         const raw = tab.board;
         if (!raw || await measurementBoardFingerprint(raw) !== target.signature) continue;
@@ -134,6 +196,7 @@ export function installAriesMeasureLink(): void {
         // Set request to null before store notifications from highlighting. Keep the
         // fragment intact in browser history, but run only once per opened link.
         request = null;
+        hidePending();
         boardStore.switchTab(tab.id);
         ensureBoardPanel(tab.id, tab.fileName);
         getDockviewApi()?.getPanel(boardPanelId(tab.id))?.api.setActive();
@@ -159,10 +222,12 @@ export function installAriesMeasureLink(): void {
         return;
       }
       if (target === request && location.hash === lastHash) {
-        notifyOnce(`Hãy mở đúng file “${target.fileName}” và revision trong cửa sổ này. Link chỉ tô khi dữ liệu bo trùng khớp.`, 'info');
+        showPending(target);
+        if (tabs.length) notifyOnce('Bo đang mở chưa trùng dữ liệu trong link; chưa tô điểm đo.', 'info');
       }
     } catch {
-      notifyOnce('Không khôi phục được bo. Hãy mở lại đúng file trên BoardRipper; chưa tô điểm đo.', 'error');
+      if (target === request) showPending(target);
+      notifyOnce('Không khôi phục được bo. Chọn đúng file để BoardRipper tiếp tục; chưa tô điểm đo.', 'error');
     } finally {
       busy = false;
       if (rerun) { rerun = false; window.setTimeout(run, 0); }
