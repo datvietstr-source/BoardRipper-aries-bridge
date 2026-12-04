@@ -14,7 +14,7 @@ import { startMcpBridgeIfEnabled } from './store/mcp-bridge';
 import { initSessionStore } from './store/session-store';
 import { installStaleBuildGuard } from './store/stale-build';
 import { applyDocumentLanguage } from './i18n';
-
+import { installAriesBridge } from './aries-bridge';
 // The boot gate in index.html has already written its message into #root when
 // this is set; mounting would paint the app over it and then fail somewhere
 // deeper. Nothing below this line runs on an unsupported browser.
@@ -26,7 +26,7 @@ if (!window.__brUnsupported) {
   initSessionStore();
   installStaleBuildGuard();
   applyDocumentLanguage();
-
+installAriesBridge();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <RootErrorBoundary>
