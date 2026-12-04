@@ -18,7 +18,7 @@ type BridgeRecord = {
   side: 'TOP' | 'BOTTOM' | 'UNKNOWN';
   source: 'boardripper-lite-user-selection';
 };
-type Pairing = { session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean };
+type Pairing = { session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean; net_index?: boolean };
 type ActiveBoard = { id: string; file_name: string; revision: string | null };
 type Snapshot = { board: ActiveBoard | null; selection: BridgeRecord | null; raw: BoardData | null; tabId: number | null };
 
@@ -29,6 +29,51 @@ function getBoard(): ActiveBoard | null {
   const revision = board.revisions?.find(r => r.index === board.activeRevision);
   return { id: `${tab.id}:${revision?.index ?? 0}`, file_name: tab.fileName,
     revision: revision?.label ?? null };
+}
+
+type NetRow = [net: string, component: string, pin: string, side: 'TOP' | 'BOTTOM',
+  kind: 'pin' | 'test' | 'resistor' | 'unaddressable', area: number];
+const MAX_INDEX_BODY = 768 * 1024;
+const MAX_INDEX_ROWS = 14000;
+const safeIndexText = (s: string) => s.length > 0 && s.length <= 100 &&
+  [...s].every(ch=>ch.charCodeAt(0)>=32 && ch.charCodeAt(0)!==127);
+
+/** Compact electrical names only. Coordinates, file bytes, schematic and geometry stay local. */
+export function compactNetRows(board: BoardData): NetRow[] {
+  const rows: NetRow[] = [];
+  const names = new Map<string,number>();
+  for (const part of board.parts) {
+    const key=part.name.trim().toUpperCase();
+    names.set(key,(names.get(key)??0)+1);
+  }
+  for (const [name, net] of board.nets) {
+    if (!safeIndexText(name) || name !== name.trim()) continue;
+    const seen = new Set<string>();
+    for (const {partIndex,pinIndex} of net.pinIndices) {
+      const key = partIndex+':'+pinIndex;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const part = board.parts[partIndex], pin = part?.pins[pinIndex];
+      if (!part || part.hidden || !pin || pin.net !== name) continue;
+      const component = part.name.trim(), label = pin.number.trim() || pin.name.trim();
+      if (!safeIndexText(component) || !safeIndexText(label) ||
+          (pin.side !== 'top' && pin.side !== 'bottom')) continue;
+      const box = pin.padBounds;
+      const derivedArea = box ? (box.maxX-box.minX)*(box.maxY-box.minY) : 0;
+      // Only a coarse, non-spatial ranking derived from the visible pad.
+      const area = Number.isFinite(derivedArea) ? Math.min(1_000_000, Math.max(0,Math.round(derivedArea/100))) : 0;
+      const addressable = names.get(component.toUpperCase())===1 &&
+        part.pins.filter(p=>(p.number.trim()||p.name.trim())===label).length===1;
+      const kind = !addressable ? 'unaddressable' : /^(?:TP|TESTPOINT)[_.-]?\d+[A-Z]?$/i.test(component) ? 'test' :
+        /^(?:R|NR|PR)[_.-]?\d+[A-Z]?$/i.test(component) && part.pins.length===2
+        && (part.type==='smd' || part.type==='throughhole') && part.pins.filter(p=>p.net===name).length===1
+        && area>0 && Number.isFinite(pin.position.x) && Number.isFinite(pin.position.y) ? 'resistor' : 'pin';
+      const side=(pin.side==='top')===(board.primarySide!=='bottom')?'TOP':'BOTTOM';
+      rows.push([name, component, label, side, kind, area]);
+      if (rows.length > MAX_INDEX_ROWS) throw new Error('Bo vượt giới hạn đồng bộ; em chưa gửi dữ liệu.');
+    }
+  }
+  return rows;
 }
 
 function getSelected(): BridgeRecord | null {
@@ -118,6 +163,11 @@ export function installAriesBridge(): void {
   const sendBtn = document.createElement('button');
   sendBtn.textContent = 'Gửi chân đã chọn';
   controls.appendChild(sendBtn);
+  const indexBtn = document.createElement('button');
+  indexBtn.textContent = 'Đồng bộ net/chân';
+  indexBtn.title = 'Gửi tạm tên net và chân đã giải mã đi kèm với phiên; không gửi file bo.';
+  indexBtn.hidden = true;
+  controls.appendChild(indexBtn);
   const token = document.createElement('div');
   token.id = 'token';
   panel.appendChild(token);
@@ -145,6 +195,9 @@ export function installAriesBridge(): void {
   let lastKey = '';
   let boardAware = false;
   let measureLinks = false;
+  let netIndex = false;
+  let sharedRaw: BoardData | null = null;
+  let sharedSignature: string | null = null;
   let lastRaw: BoardData | null = null;
   let sending = false;
   let queued: Snapshot | undefined;
@@ -196,6 +249,8 @@ export function installAriesBridge(): void {
           await postJson('/bridge/selection', { session_token: sentToken,
             selection: current.selection, ...(boardAware ? { board } : {}) });
           if (pairedToken === sentToken) {
+            sharedRaw = current.raw;
+            sharedSignature = signature;
             status.textContent = current.selection
               ? `Đã gửi: ${current.selection.component} / ${current.selection.pin} / ${current.selection.net}`
               : current.board ? 'Đã đồng bộ bo; chưa chọn chân.' : 'Đã đồng bộ: chưa mở bo.';
@@ -232,6 +287,10 @@ export function installAriesBridge(): void {
       queued = undefined;
       boardAware = data.board_context === true;
       measureLinks = boardAware && data.measurement_links === true;
+      netIndex = measureLinks && data.net_index === true;
+      indexBtn.hidden = !netIndex;
+      sharedRaw = null;
+      sharedSignature = null;
       pairedToken = data.session_token;
       expiry = Date.now() + Math.min(data.expires_seconds * 1000, SESSION_TTL_MS);
       token.textContent = 'Mã phiên: ' + pairedToken;
@@ -242,6 +301,34 @@ export function installAriesBridge(): void {
       status.textContent = 'Chưa kết nối MCP: ' + String(e) +
         '. Cần triển khai Bridge Receiver lên Render trước.';
     }
+  };
+  indexBtn.onclick = async () => {
+    const paired = pairedToken, raw = boardStore.rawBoard, board = boardStore.board;
+    const fingerprint = sharedSignature;
+    if (!netIndex || !paired || Date.now()>=expiry || !raw || !board) {
+      status.textContent = 'Hãy mở đúng bo và kết nối MCP lại trước.'; return;
+    }
+    if (!fingerprint || raw !== sharedRaw) {
+      status.textContent = 'Đang nhận diện bo mới. Chờ dòng Đã đồng bộ rồi thử lại.'; return;
+    }
+    if (!window.confirm('Chia sẻ tên linh kiện, nhãn chân, mặt bo và tên net của bo đang mở trong phiên MCP này? Không gửi file bo, tọa độ pad hay sơ đồ. Dữ liệu tự hết hạn cùng mã phiên.')) return;
+    indexBtn.disabled = true;
+    try {
+      const rows = compactNetRows(board);
+      if (!rows.length) { status.textContent = 'Không có chân/net để đồng bộ.'; return; }
+      const payload={session_token:paired,board_fingerprint:fingerprint,rows};
+      if(new TextEncoder().encode(JSON.stringify(payload)).byteLength>MAX_INDEX_BODY){
+        status.textContent = 'Bo vượt dung lượng đồng bộ. Chưa gửi dữ liệu.';return;
+      }
+      if (paired !== pairedToken || raw !== boardStore.rawBoard) {
+        status.textContent = 'Bo hoặc phiên đã đổi. Chưa gửi dữ liệu.';return;
+      }
+      const result=await postJson('/bridge/net-index',payload);
+      if (paired===pairedToken && raw===boardStore.rawBoard)
+        status.textContent = `Đã đồng bộ ${result.nets} net / ${result.pins} chân. Dùng mã phiên này trong chat.`;
+    } catch(e) {
+      status.textContent = 'Chưa đồng bộ net/chân: ' + String(e);
+    } finally { indexBtn.disabled = false; }
   };
   tokenCopyBtn.onclick = async () => {
     if (pairedToken) {
