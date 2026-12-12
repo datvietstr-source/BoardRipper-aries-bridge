@@ -356,17 +356,23 @@ test('Aries MCP syncs and copies after one click, then does not share a differen
   });
   const fixture = fs.readFileSync(TEST_BVR1);
   await page.goto('.');
-  await page.getByRole('button', { name: 'Aries Bridge', exact: true }).click();
+  await page.getByRole('button', { name: 'Menu Trợ Lý', exact: true }).click();
   const connect = page.getByRole('button', { name: 'Kết nối MCP', exact: true });
   const state = page.locator('#aries-bridge-root').locator('#state');
   await connect.click();
   await expect(state).toContainText('Chọn file boardview');
   expect(traffic).toEqual([]);
+  const panel = page.locator('#aries-bridge-root').locator('#panel');
+  await panel.getByRole('button', { name: 'Đóng', exact: true }).click();
   const openBoard = (name: string) => page.getByTestId('file-input').setInputFiles({
     name, mimeType: 'application/octet-stream', buffer: fixture,
   });
   await openBoard('aries-fixture-one.bvr');
   await expect(page.locator('#aries-bridge-root').locator('#panel')).toContainText('aries-fixture-one.bvr');
+  await expect(page.locator('#aries-bridge-root').locator('#net-ready')).toContainText(/Đã nhận \d+ net \/ \d+ chân trên máy/);
+  expect(traffic).toEqual([]); // Opening the file alone prepares, but does not share, the index.
+  await expect(panel).not.toBeVisible();
+  await page.getByRole('button', { name: 'Menu Trợ Lý', exact: true }).click();
   await page.evaluate(() => navigator.clipboard.writeText('clipboard-before-connect'));
   await connect.click();
   await expect.poll(() => traffic.map(x => x.path)).toEqual(['/bridge/session','/bridge/selection','/bridge/net-index']);
@@ -411,7 +417,7 @@ test('Aries MCP does not copy failed sync and allows retry if clipboard is block
   });
   await page.goto('.');
   await page.getByTestId('file-input').setInputFiles(TEST_BVR1);
-  await page.getByRole('button', { name: 'Aries Bridge', exact: true }).click();
+  await page.getByRole('button', { name: 'Menu Trợ Lý', exact: true }).click();
   const state = page.locator('#aries-bridge-root').locator('#state');
   await expect(page.locator('#aries-bridge-root').locator('#panel')).toContainText('test-board.bvr');
   const copy = page.getByRole('button', { name: 'Sao chép mã phiên', exact: true });

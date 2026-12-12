@@ -159,14 +159,14 @@ export function installAriesBridge(): void {
   shadow.appendChild(style);
   const openBtn = document.createElement('button');
   openBtn.id = 'open';
-  openBtn.textContent = 'Aries Bridge';
+  openBtn.textContent = 'Menu Trợ Lý';
   shadow.appendChild(openBtn);
   const panel = document.createElement('div');
   panel.id = 'panel';
   panel.hidden = true;
   shadow.appendChild(panel);
   const heading = document.createElement('strong');
-  heading.textContent = 'Aries · Pin / Net Bridge';
+  heading.textContent = 'Trợ Lý Bo Mạch · Net/chân';
   panel.appendChild(heading);
   const description = document.createElement('p');
   description.textContent = 'Bấm Kết nối MCP để chia sẻ tạm tên file, revision, dấu nhận diện bo, tên net và nhãn/mặt chân của bo đang mở. Không gửi file bo, tọa độ hay sơ đồ.';
@@ -175,6 +175,11 @@ export function installAriesBridge(): void {
   const active = document.createElement('div');
   active.style.cssText = 'font-size:12px;overflow-wrap:anywhere;margin-bottom:6px;';
   panel.appendChild(active);
+  const localReady = document.createElement('div');
+  localReady.id = 'net-ready';
+  localReady.style.cssText = 'font-size:12px;margin-bottom:6px;';
+  localReady.setAttribute('role', 'status');
+  panel.appendChild(localReady);
   const selected = document.createElement('div');
   selected.id = 'selected';
   selected.textContent = 'Chưa chọn chân';
@@ -227,6 +232,46 @@ export function installAriesBridge(): void {
   let connecting = false;
   let boardEpoch = 0;
   let lastBoard: Snapshot | null = null;
+  type Prepared = { rows: NetRow[]; signature: string | null; error?: string };
+  let prepared: { start: () => void; result: Promise<Prepared> } | null = null;
+  const noIndex: Prepared = { rows: [], signature: null };
+  // Build the local electrical index as soon as a board appears, even if
+  // the menu is closed. Only the current board is held in memory and HTTP
+  // sharing remains exclusively behind the explicit MCP button.
+  function prepareLocal(state: Snapshot) {
+    prepared = null;
+    const epoch = boardEpoch, raw = state.raw, board = boardStore.board;
+    if (!raw || !state.board || !board) { localReady.textContent = ''; return; }
+    localReady.textContent = 'Đang nhận diện net/chân trên máy…';
+    let started = false;
+    let finish!: (value: Prepared) => void;
+    const result = new Promise<Prepared>(resolve => { finish = resolve; });
+    function start() {
+      if (started) return;
+      started = true;
+      if (epoch !== boardEpoch) { finish(noIndex); return; }
+      void (async () => {
+        try {
+          const rows = compactNetRows(board!);
+          if (!rows.length) throw new Error('Bo này không có net/chân hợp lệ để đồng bộ.');
+          const signature = await measurementBoardFingerprint(raw!);
+          if (!signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
+          if (epoch !== boardEpoch) { finish(noIndex); return; }
+          const nets = new Set(rows.map(row => row[0])).size;
+          localReady.textContent = `Đã nhận ${nets} net / ${rows.length} chân trên máy.`;
+          finish({ rows, signature });
+        } catch (e) {
+          const error = e instanceof Error ? e.message : 'Chưa đọc được net/chân.';
+          if (epoch === boardEpoch) localReady.textContent = error;
+          finish({ ...noIndex, error });
+        }
+      })();
+    }
+    prepared = { start, result };
+    // Give BoardRipper a chance to draw the board before indexing large files.
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(start, { timeout: 700 });
+    else setTimeout(start, 0);
+  }
   const snapshot = (): Snapshot => {
     const board = getBoard();
     return { board, selection: board ? getSelected() : null, raw: boardStore.rawBoard, tabId: boardStore.activeTabId };
@@ -282,6 +327,7 @@ export function installAriesBridge(): void {
     if (changed) {
       boardEpoch++;
       if (link || connecting) clearLink('Bo đã đổi. Bấm Kết nối MCP để lấy mã mới cho đúng bo.', true);
+      prepareLocal(state);
       return;
     }
     if (keyFor(previous) !== keyFor(record)) send();
@@ -295,15 +341,19 @@ export function installAriesBridge(): void {
       const state = snapshot(), board = boardStore.board;
       if (!state.board || !state.raw || !board) throw new Error('Hãy mở file boardview trước.');
       const shouldIndex = current.capabilities.net_index === true && current.capabilities.board_context === true && current.capabilities.measurement_links === true;
+      const local = prepared;
+      local?.start();
+      const index = shouldIndex ? await (local?.result ?? Promise.resolve(noIndex)) : noIndex;
+      check(current);
+      if (shouldIndex && (index.error || !index.signature)) throw new Error(index.error ?? 'Chưa có dữ liệu net/chân cho bo này.');
       if (current.capabilities.board_context && current.capabilities.measurement_links) {
-        current.signature = await measurementBoardFingerprint(state.raw);
+        current.signature = index.signature ?? await measurementBoardFingerprint(state.raw);
         check(current);
         if (!current.signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
         const entry = boardStore.openBoardEntries().find(e => e.active);
         if (entry) rememberMeasurementBoard(current.signature, { ...entry, revisionIndex: state.raw.activeRevision ?? null });
       }
-      const rows = shouldIndex ? compactNetRows(board) : [];
-      if (shouldIndex && !rows.length) throw new Error('Bo này không có net/chân hợp lệ để đồng bộ.');
+      const rows = shouldIndex ? index.rows : [];
       const payload = { session_token: current.token, board_fingerprint: current.signature, rows };
       if (shouldIndex && new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_INDEX_BODY)
         throw new Error('Dữ liệu vượt dung lượng đồng bộ. Chưa gửi chỉ mục.');
