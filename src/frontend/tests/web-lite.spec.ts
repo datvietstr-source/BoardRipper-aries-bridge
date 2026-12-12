@@ -333,3 +333,93 @@ test('a board opened once reopens after a reload without asking for the folder',
 
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+// Regression: pairing a board is one visible user action. The test server only
+// sees a tiny, synthetic electrical index, never a fixture file or geometry.
+test('Aries MCP syncs and copies after one click, then does not share a different board', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const code = 'fixture_session_never_real_001';
+  const traffic: { path: string; data: Record<string, unknown> }[] = [];
+  let allowIndex!: () => void;
+  const indexGate = new Promise<void>(resolve => { allowIndex = resolve; });
+  await page.route('https://tro-ly-phan-cung-ai-mcp.onrender.com/bridge/**', async route => {
+    const endpoint = new URL(route.request().url()).pathname;
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type',
+      'access-control-allow-methods': 'POST,OPTIONS' };
+    if (route.request().method() === 'OPTIONS') { await route.fulfill({ status: 204, headers }); return; }
+    traffic.push({ path: endpoint, data: route.request().postDataJSON() });
+    if (endpoint === '/bridge/net-index') await indexGate;
+    const json = endpoint === '/bridge/session'
+      ? { session_token: code, expires_seconds: 600, board_context: true, net_index: true, measurement_links: true }
+      : endpoint === '/bridge/net-index' ? { nets: 9, pins: 17 } : { ok: true };
+    await route.fulfill({ json, headers });
+  });
+  const fixture = fs.readFileSync(TEST_BVR1);
+  await page.goto('.');
+  await page.getByRole('button', { name: 'Aries Bridge', exact: true }).click();
+  const connect = page.getByRole('button', { name: 'Kết nối MCP', exact: true });
+  const state = page.locator('#aries-bridge-root').locator('#state');
+  await connect.click();
+  await expect(state).toContainText('Chọn file boardview');
+  expect(traffic).toEqual([]);
+  const openBoard = (name: string) => page.getByTestId('file-input').setInputFiles({
+    name, mimeType: 'application/octet-stream', buffer: fixture,
+  });
+  await openBoard('aries-fixture-one.bvr');
+  await expect(page.locator('#aries-bridge-root').locator('#panel')).toContainText('aries-fixture-one.bvr');
+  await page.evaluate(() => navigator.clipboard.writeText('clipboard-before-connect'));
+  await connect.click();
+  await expect.poll(() => traffic.map(x => x.path)).toEqual(['/bridge/session','/bridge/selection','/bridge/net-index']);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('clipboard-before-connect');
+  await expect(page.getByText('Mã phiên:', { exact: false })).toHaveCount(0);
+  const sent = traffic[2].data;
+  expect(Object.keys(sent).sort()).toEqual(['board_fingerprint','rows','session_token']);
+  expect(sent.board_fingerprint).toMatch(/^[0-9a-f]{64}$/);
+  expect(sent.rows).toEqual(expect.arrayContaining([expect.arrayContaining([expect.any(String),'U1'])]));
+  allowIndex();
+  await expect(state).toContainText('Đã đồng bộ 9 net / 17 chân. Đã sao chép mã phiên.');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(code);
+  await expect(page.getByRole('button', { name: 'Đồng bộ net/chân' })).not.toBeVisible();
+  // Explicitly switching board ends this session; no automatic upload for a new tab.
+  await openBoard('aries-fixture-two.bvr');
+  await expect(state).toContainText('Bo đã đổi');
+  await expect.poll(() => traffic.length).toBe(4);
+  expect(traffic[3]).toEqual({path:'/bridge/selection',data:{session_token:code,board:null,selection:null}});
+  await expect(page.getByRole('button', { name: 'Sao chép mã phiên' })).not.toBeVisible();
+});
+
+test('Aries MCP does not copy failed sync and allows retry if clipboard is blocked', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      write: () => Promise.reject(new DOMException('blocked for test', 'NotAllowedError')),
+      writeText: () => Promise.reject(new DOMException('blocked for test', 'NotAllowedError')),
+    } });
+    document.execCommand = () => false;
+  });
+  let attempt = 0;
+  await page.route('https://tro-ly-phan-cung-ai-mcp.onrender.com/bridge/**', async route => {
+    const endpoint = new URL(route.request().url()).pathname;
+    const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type',
+      'access-control-allow-methods': 'POST,OPTIONS' };
+    if (route.request().method() === 'OPTIONS') { await route.fulfill({ status: 204, headers }); return; }
+    const index = endpoint === '/bridge/net-index';
+    const unsuccessful = index && ++attempt === 1;
+    const json = endpoint === '/bridge/session'
+      ? { session_token: 'fixture_for_denied_clipboard_002', expires_seconds: 600, board_context: true, net_index: true, measurement_links: true }
+      : index ? { nets: 4, pins: 12 } : { ok: true };
+    await route.fulfill({ status: unsuccessful ? 503 : 200, headers, json });
+  });
+  await page.goto('.');
+  await page.getByTestId('file-input').setInputFiles(TEST_BVR1);
+  await page.getByRole('button', { name: 'Aries Bridge', exact: true }).click();
+  const state = page.locator('#aries-bridge-root').locator('#state');
+  await expect(page.locator('#aries-bridge-root').locator('#panel')).toContainText('test-board.bvr');
+  const copy = page.getByRole('button', { name: 'Sao chép mã phiên', exact: true });
+  await page.getByRole('button', { name: 'Kết nối MCP', exact: true }).click();
+  await expect(state).toContainText('Chưa đồng bộ với MCP');
+  await expect(copy).not.toBeVisible();
+  await page.getByRole('button', { name: 'Đồng bộ net/chân', exact: true }).click();
+  await expect(state).toContainText('Đã đồng bộ 4 net / 12 chân. Trình duyệt chưa cho tự sao chép.');
+  await expect(copy).toBeVisible();
+  expect(attempt).toBe(2);
+});

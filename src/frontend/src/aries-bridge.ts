@@ -1,9 +1,10 @@
 /**
- * Aries BoardRipper Lite Bridge v2.1
+ * Aries BoardRipper Lite Bridge
  * Always-on local pin/net bridge; auto-transfer only after explicit MCP pairing.
  * Verified against BoardRipper's boardStore + parsers/types.ts (2026-12-04).
  * The receiver must be deployed separately before HTTPS pairing works.
  */
+import { copyText } from './clipboard';
 import { boardStore } from './store/board-store';
 import type { BoardData } from './parsers/types';
 import { measurementBoardFingerprint, rememberMeasurementBoard } from './aries-board-identity';
@@ -46,6 +47,8 @@ export function compactNetRows(board: BoardData): NetRow[] {
     const key=part.name.trim().toUpperCase();
     names.set(key,(names.get(key)??0)+1);
   }
+  // Avoid scanning every pin on large ICs once per net entry.
+  const pinLabelCounts = new Map<number, Map<string, number>>();
   for (const [name, net] of board.nets) {
     if (!safeIndexText(name) || name !== name.trim()) continue;
     const seen = new Set<string>();
@@ -62,8 +65,16 @@ export function compactNetRows(board: BoardData): NetRow[] {
       const derivedArea = box ? (box.maxX-box.minX)*(box.maxY-box.minY) : 0;
       // Only a coarse, non-spatial ranking derived from the visible pad.
       const area = Number.isFinite(derivedArea) ? Math.min(1_000_000, Math.max(0,Math.round(derivedArea/100))) : 0;
-      const addressable = names.get(component.toUpperCase())===1 &&
-        part.pins.filter(p=>(p.number.trim()||p.name.trim())===label).length===1;
+      let labels = pinLabelCounts.get(partIndex);
+      if (!labels) {
+        labels = new Map();
+        for (const p of part.pins) {
+          const pinLabel = p.number.trim() || p.name.trim();
+          labels.set(pinLabel, (labels.get(pinLabel) ?? 0) + 1);
+        }
+        pinLabelCounts.set(partIndex, labels);
+      }
+      const addressable = names.get(component.toUpperCase())===1 && labels.get(label)===1;
       const kind = !addressable ? 'unaddressable' : /^(?:TP|TESTPOINT)[_.-]?\d+[A-Z]?$/i.test(component) ? 'test' :
         /^(?:R|NR|PR)[_.-]?\d+[A-Z]?$/i.test(component) && part.pins.length===2
         && (part.type==='smd' || part.type==='throughhole') && part.pins.filter(p=>p.net===name).length===1
@@ -100,11 +111,28 @@ async function postJson(path: string, payload: object): Promise<any> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     credentials: 'omit',
-    cache: 'no-store'
+    cache: 'no-store',
+    signal: AbortSignal.timeout(path === '/bridge/session' ? 85_000 : 25_000)
   });
   const text = await response.text();
-  if (!response.ok) throw new Error(`${path}: HTTP ${response.status} ${text.slice(0, 100)}`);
+  if (!response.ok) throw new Error(`Máy chủ báo HTTP ${response.status}.`);
   return JSON.parse(text);
+}
+
+// Calling write() on the click preserves the browser's user gesture while
+// the receiver creates and synchronizes the session. No clipboard text is
+// produced unless the board and its index have both been acknowledged.
+function reserveSessionClipboard() {
+  if (typeof ClipboardItem !== 'function' || !navigator.clipboard?.write) return null;
+  let resolve!: (blob: Blob) => void, reject!: (reason: Error) => void;
+  const blob = new Promise<Blob>((yes, no) => { resolve = yes; reject = no; });
+  void blob.catch(() => {});
+  try {
+    const written = navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+      .then(() => true, () => false);
+    return { written, copy: (text: string) => resolve(new Blob([text], { type: 'text/plain' })),
+      cancel: () => reject(new Error('Phiên chưa đồng bộ.')) };
+  } catch { return null; }
 }
 
 export function installAriesBridge(): void {
@@ -141,7 +169,7 @@ export function installAriesBridge(): void {
   heading.textContent = 'Aries · Pin / Net Bridge';
   panel.appendChild(heading);
   const description = document.createElement('p');
-  description.textContent = 'Sau khi kết nối, chia sẻ tên file, revision nếu có, dấu nhận diện bo và chân/net đã chọn. Không gửi nội dung file.';
+  description.textContent = 'Bấm Kết nối MCP để chia sẻ tạm tên file, revision, dấu nhận diện bo, tên net và nhãn/mặt chân của bo đang mở. Không gửi file bo, tọa độ hay sơ đồ.';
   description.style.fontSize = '12px';
   panel.appendChild(description);
   const active = document.createElement('div');
@@ -177,7 +205,7 @@ export function installAriesBridge(): void {
   panel.appendChild(tokenCopyBtn);
   const alwaysOnNote = document.createElement('p');
   alwaysOnNote.style.fontSize = '12px';
-  alwaysOnNote.textContent = 'Bridge luôn bật. Tự gửi chân/net sau khi bạn nhấn Kết nối MCP và phiên còn hiệu lực.';
+  alwaysOnNote.textContent = 'Bridge luôn bật. Mã phiên tự sao chép khi đồng bộ xong. Chỉ dán vào cuộc chat Trợ lý Bo Mạch. Khi đổi bo hoặc revision, cần kết nối phiên mới.';
   panel.appendChild(alwaysOnNote);
   const status = document.createElement('div');
   status.id = 'state';
@@ -190,79 +218,136 @@ export function installAriesBridge(): void {
   panel.appendChild(closeBtn);
   document.body.appendChild(holder);
 
-  let pairedToken: string | null = null;
-  let expiry = 0;
-  let lastKey = '';
-  let boardAware = false;
-  let measureLinks = false;
-  let netIndex = false;
-  let sharedRaw: BoardData | null = null;
-  let sharedSignature: string | null = null;
-  let lastRaw: BoardData | null = null;
-  let sending = false;
-  let queued: Snapshot | undefined;
+  type Link = {
+    token: string; expires: number; boardEpoch: number; signature: string | null;
+    capabilities: Pairing; ready: boolean; io: Promise<void>; lastSent: string;
+    summary: string; expiryTimer?: ReturnType<typeof setTimeout>;
+  };
+  let link: Link | null = null;
+  let connecting = false;
+  let boardEpoch = 0;
+  let lastBoard: Snapshot | null = null;
   const snapshot = (): Snapshot => {
     const board = getBoard();
     return { board, selection: board ? getSelected() : null, raw: boardStore.rawBoard, tabId: boardStore.activeTabId };
   };
+  const keyFor = (record: BridgeRecord | null) => JSON.stringify(record);
+  const live = (current: Link) =>
+    link === current && current.boardEpoch === boardEpoch && Date.now() < current.expires;
+  const clearLink = (message: string, revoke = false) => {
+    const old = link;
+    link = null;
+    if (old?.expiryTimer) clearTimeout(old.expiryTimer);
+    if (revoke && old?.capabilities.board_context && Date.now() < old.expires) {
+      // After pending writes, clear old context so an old code cannot resolve
+      // the old board as the active board when the viewer changed tabs.
+      void old.io.then(() => postJson('/bridge/selection', {
+        session_token: old.token, board: null, selection: null,
+      })).catch(() => {});
+    }
+    token.textContent = '';
+    tokenCopyBtn.hidden = true;
+    indexBtn.hidden = true;
+    status.textContent = message;
+  };
+  const selectionPayload = (current: Link, state: Snapshot) => {
+    const board = state.board && current.signature ? { ...state.board, fingerprint: current.signature } : state.board;
+    return { session_token: current.token, selection: state.selection,
+      ...(current.capabilities.board_context ? { board } : {}) };
+  };
+  // Serialize selections and coalesce queued clicks without recomputing or
+  // resending the index. A new board is never uploaded under the old code.
+  const send = (force = false) => {
+    const current = link;
+    if (!current?.ready || !live(current)) return;
+    current.io = current.io.then(async () => {
+      if (!live(current) || !current.ready) return;
+      const state = snapshot(), key = keyFor(state.selection);
+      if (!current.capabilities.board_context && !state.selection) return;
+      if (!force && key === current.lastSent) return;
+      current.lastSent = key;
+      await postJson('/bridge/selection', selectionPayload(current, state));
+    }).catch(() => {
+      if (live(current)) status.textContent = 'Chưa gửi được chân đang chọn. Thử lại bằng nút Gửi chân đã chọn.';
+    });
+  };
   const show = () => {
     const state = snapshot();
     const { board, selection: record } = state;
-    active.textContent = board
-      ? `Bo đang mở: ${board.file_name} · ${board.revision ?? 'chưa xác minh revision'}`
-      : 'Chưa mở boardview';
-    selected.textContent = record
-      ? `${record.component} · ${record.pin} · ${record.net} · ${record.side}`
-      : 'Chưa chọn chân hợp lệ';
-    const key = JSON.stringify([board, record]);
-    if (lastKey === key && lastRaw === state.raw) return;
-    lastRaw = state.raw;
-    lastKey = key;
-    if (pairedToken && Date.now() < expiry) void send(state);
-  };
-  const send = async (state: Snapshot) => {
-    if (!pairedToken || Date.now() >= expiry) {
-      status.textContent = 'Phiên chưa mở hoặc hết hạn; nhấn Kết nối MCP.';
+    active.textContent = board ? `Bo đang mở: ${board.file_name} · ${board.revision ?? 'chưa xác minh revision'}` : 'Chưa mở boardview';
+    selected.textContent = record ? `${record.component} · ${record.pin} · ${record.net} · ${record.side}` : 'Chưa chọn chân hợp lệ';
+    const changed = !lastBoard || lastBoard.raw !== state.raw || lastBoard.tabId !== state.tabId || lastBoard.board?.id !== board?.id;
+    const previous = lastBoard?.selection ?? null;
+    lastBoard = state;
+    if (changed) {
+      boardEpoch++;
+      if (link || connecting) clearLink('Bo đã đổi. Bấm Kết nối MCP để lấy mã mới cho đúng bo.', true);
       return;
     }
-    if (!boardAware && !state.selection) return; // compatible with the old receiver
-    queued = state;
-    if (sending) return;
-    sending = true;
-    try {
-      while (queued && pairedToken && Date.now() < expiry) {
-        const current = queued;
-        const sentToken: string = pairedToken;
-        queued = undefined;
-        try {
-          const signature = measureLinks && current.raw ? await measurementBoardFingerprint(current.raw) : null;
-          if (sentToken !== pairedToken || Date.now() >= expiry) continue;
-          // Coalesce selections made while hashing; never publish a superseded board.
-          if (queued) continue;
-          const entry = current.tabId === boardStore.activeTabId
-            ? boardStore.openBoardEntries().find(e => e.active) : undefined;
-          if (signature && entry && current.raw && current.raw === boardStore.rawBoard) {
-            rememberMeasurementBoard(signature, { ...entry, revisionIndex: current.raw.activeRevision ?? null });
-          }
-          const board = current.board && signature
-            ? { ...current.board, fingerprint: signature } : current.board;
-          await postJson('/bridge/selection', { session_token: sentToken,
-            selection: current.selection, ...(boardAware ? { board } : {}) });
-          if (pairedToken === sentToken) {
-            sharedRaw = current.raw;
-            sharedSignature = signature;
-            status.textContent = current.selection
-              ? `Đã gửi: ${current.selection.component} / ${current.selection.pin} / ${current.selection.net}`
-              : current.board ? 'Đã đồng bộ bo; chưa chọn chân.' : 'Đã đồng bộ: chưa mở bo.';
-          }
-        } catch (e) {
-          if (pairedToken === sentToken)
-            status.textContent = `Chưa đồng bộ với MCP: ${String(e)}. Kết nối lại trước khi dùng dữ liệu trên chat.`;
-        }
+    if (keyFor(previous) !== keyFor(record)) send();
+  };
+  const check = (current: Link) => {
+    if (!live(current)) throw new Error('Bo hoặc phiên đã đổi. Bấm Kết nối MCP lại.');
+  };
+  async function synchronize(current: Link) {
+    const work = current.io.then(async () => {
+      check(current);
+      const state = snapshot(), board = boardStore.board;
+      if (!state.board || !state.raw || !board) throw new Error('Hãy mở file boardview trước.');
+      const shouldIndex = current.capabilities.net_index === true && current.capabilities.board_context === true && current.capabilities.measurement_links === true;
+      if (current.capabilities.board_context && current.capabilities.measurement_links) {
+        current.signature = await measurementBoardFingerprint(state.raw);
+        check(current);
+        if (!current.signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
+        const entry = boardStore.openBoardEntries().find(e => e.active);
+        if (entry) rememberMeasurementBoard(current.signature, { ...entry, revisionIndex: state.raw.activeRevision ?? null });
       }
-    } finally {
-      sending = false;
+      const rows = shouldIndex ? compactNetRows(board) : [];
+      if (shouldIndex && !rows.length) throw new Error('Bo này không có net/chân hợp lệ để đồng bộ.');
+      const payload = { session_token: current.token, board_fingerprint: current.signature, rows };
+      if (shouldIndex && new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_INDEX_BODY)
+        throw new Error('Dữ liệu vượt dung lượng đồng bộ. Chưa gửi chỉ mục.');
+      check(current);
+      const sending = snapshot();
+      if (current.capabilities.board_context || sending.selection)
+        await postJson('/bridge/selection', selectionPayload(current, sending));
+      check(current);
+      current.lastSent = keyFor(sending.selection);
+      if (shouldIndex) {
+        const result = await postJson('/bridge/net-index', payload);
+        check(current);
+        if (!Number.isSafeInteger(result?.nets) || result.nets < 1 || !Number.isSafeInteger(result?.pins) || result.pins < 1)
+          throw new Error('Máy chủ chưa xác nhận dữ liệu net/chân.');
+        current.summary = `Đã đồng bộ ${result.nets} net / ${result.pins} chân.`;
+      } else {
+        current.summary = 'Máy chủ chỉ nhận chân đang chọn, chưa hỗ trợ đồng bộ tất cả net/chân.';
+      }
+      current.ready = true;
+    });
+    current.io = work.catch(() => {});
+    await work;
+    check(current);
+    token.textContent = 'Mã phiên: ' + current.token;
+    tokenCopyBtn.hidden = false;
+    indexBtn.hidden = true;
+    send(); // if the selected pin changed during indexing, propagate it now
+  }
+  async function copySession(current: Link, reserved: ReturnType<typeof reserveSessionClipboard>) {
+    check(current);
+    reserved?.copy(current.token);
+    let copied = await reserved?.written;
+    if (!copied && live(current)) {
+      try { await copyText(current.token); copied = true; } catch { /* manual button remains available */ }
     }
+    if (live(current)) status.textContent = current.summary +
+      (copied ? ' Đã sao chép mã phiên. Dán mã vào chat.' : ' Trình duyệt chưa cho tự sao chép. Bấm Sao chép mã phiên.');
+  }
+  const syncFailed = (current: Link | null, error: unknown, epoch: number) => {
+    if (epoch !== boardEpoch || (current && !live(current))) return;
+    status.textContent = 'Chưa đồng bộ với MCP: ' +
+      (error instanceof Error && error.name !== 'TypeError' ? error.message : 'Không kết nối được máy chủ.') +
+      (current ? ' Bấm Đồng bộ net/chân để thử lại.' : ' Bấm Kết nối MCP để thử lại.');
+    indexBtn.hidden = !current;
   };
 
   openBtn.onclick = () => { panel.hidden = !panel.hidden; show(); };
@@ -271,75 +356,57 @@ export function installAriesBridge(): void {
     const record = getSelected();
     if (!record) { status.textContent = 'Hãy chọn một chân có net trước.'; return; }
     try {
-      await navigator.clipboard.writeText(
-        `${record.component} | ${record.pin} | ${record.net} | ${record.side}`
-      );
-      status.textContent = 'Đã sao chép: ' + record.component + ' / ' + record.pin + ' / ' + record.net;
-    } catch (e) {
-      status.textContent = 'Trình duyệt không cho sao chép: ' + String(e);
-    }
+      await copyText(`${record.component} | ${record.pin} | ${record.net} | ${record.side}`);
+      status.textContent = 'Đã sao chép chân/net.';
+    } catch { status.textContent = 'Trình duyệt không cho sao chép.'; }
   };
   pairBtn.onclick = async () => {
+    if (connecting) return;
+    const state = snapshot();
+    if (!state.raw || !state.board) { status.textContent = 'Chọn file boardview trước khi kết nối MCP.'; return; }
+    clearLink('Đang kết nối và đồng bộ net/chân…', true);
+    const epoch = boardEpoch, reserved = reserveSessionClipboard();
+    let current: Link | null = null;
+    connecting = pairBtn.disabled = true;
     try {
       const data = await postJson('/bridge/session', {}) as Pairing;
-      if (!data.session_token || typeof data.expires_seconds !== 'number')
-        throw new Error('Dữ liệu phiên không hợp lệ');
-      queued = undefined;
-      boardAware = data.board_context === true;
-      measureLinks = boardAware && data.measurement_links === true;
-      netIndex = measureLinks && data.net_index === true;
-      indexBtn.hidden = !netIndex;
-      sharedRaw = null;
-      sharedSignature = null;
-      pairedToken = data.session_token;
-      expiry = Date.now() + Math.min(data.expires_seconds * 1000, SESSION_TTL_MS);
-      token.textContent = 'Mã phiên: ' + pairedToken;
-      tokenCopyBtn.hidden = false;
-      status.textContent = 'Đã kết nối: Mã phiên là bí mật.';
-      void send(snapshot());
-    } catch (e) {
-      status.textContent = 'Chưa kết nối MCP: ' + String(e) +
-        '. Cần triển khai Bridge Receiver lên Render trước.';
-    }
+      if (epoch !== boardEpoch) return;
+      if (typeof data.session_token !== 'string' || !/^[A-Za-z0-9_-]{20,256}$/.test(data.session_token)
+          || !Number.isFinite(data.expires_seconds) || data.expires_seconds <= 0)
+        throw new Error('Dữ liệu phiên không hợp lệ.');
+      const ttl = Math.min(data.expires_seconds * 1000, SESSION_TTL_MS);
+      current = link = {
+        token: data.session_token, expires: Date.now() + ttl, boardEpoch: epoch,
+        signature: null, capabilities: data, ready: false, io: Promise.resolve(), lastSent: '', summary: '',
+      };
+      const expiresLink = current;
+      current.expiryTimer = setTimeout(() => {
+        if (link === expiresLink) clearLink('Mã phiên đã hết hạn. Bấm Kết nối MCP để lấy mã mới.');
+      }, ttl);
+      await synchronize(current);
+      await copySession(current, reserved);
+    } catch (e) { syncFailed(current, e, epoch); }
+    finally { reserved?.cancel(); connecting = pairBtn.disabled = false; }
   };
   indexBtn.onclick = async () => {
-    const paired = pairedToken, raw = boardStore.rawBoard, board = boardStore.board;
-    const fingerprint = sharedSignature;
-    if (!netIndex || !paired || Date.now()>=expiry || !raw || !board) {
-      status.textContent = 'Hãy mở đúng bo và kết nối MCP lại trước.'; return;
-    }
-    if (!fingerprint || raw !== sharedRaw) {
-      status.textContent = 'Đang nhận diện bo mới. Chờ dòng Đã đồng bộ rồi thử lại.'; return;
-    }
-    if (!window.confirm('Chia sẻ tên linh kiện, nhãn chân, mặt bo và tên net của bo đang mở trong phiên MCP này? Không gửi file bo, tọa độ pad hay sơ đồ. Dữ liệu tự hết hạn cùng mã phiên.')) return;
-    indexBtn.disabled = true;
-    try {
-      const rows = compactNetRows(board);
-      if (!rows.length) { status.textContent = 'Không có chân/net để đồng bộ.'; return; }
-      const payload={session_token:paired,board_fingerprint:fingerprint,rows};
-      if(new TextEncoder().encode(JSON.stringify(payload)).byteLength>MAX_INDEX_BODY){
-        status.textContent = 'Bo vượt dung lượng đồng bộ. Chưa gửi dữ liệu.';return;
-      }
-      if (paired !== pairedToken || raw !== boardStore.rawBoard) {
-        status.textContent = 'Bo hoặc phiên đã đổi. Chưa gửi dữ liệu.';return;
-      }
-      const result=await postJson('/bridge/net-index',payload);
-      if (paired===pairedToken && raw===boardStore.rawBoard)
-        status.textContent = `Đã đồng bộ ${result.nets} net / ${result.pins} chân. Dùng mã phiên này trong chat.`;
-    } catch(e) {
-      status.textContent = 'Chưa đồng bộ net/chân: ' + String(e);
-    } finally { indexBtn.disabled = false; }
+    const current = link;
+    if (!current || !live(current) || connecting) return;
+    const reserved = reserveSessionClipboard();
+    connecting = pairBtn.disabled = indexBtn.disabled = true;
+    status.textContent = 'Đang kết nối và đồng bộ net/chân…';
+    try { await synchronize(current); await copySession(current, reserved); }
+    catch (e) { syncFailed(current, e, current.boardEpoch); }
+    finally { reserved?.cancel(); connecting = pairBtn.disabled = indexBtn.disabled = false; }
   };
   tokenCopyBtn.onclick = async () => {
-    if (pairedToken) {
-      try { await navigator.clipboard.writeText(pairedToken); status.textContent = 'Đã sao chép mã phiên.'; }
-      catch(e) { status.textContent = 'Không sao chép được mã phiên: ' + String(e); }
-    }
+    const current = link;
+    if (!current?.ready || !live(current)) return;
+    await copySession(current, null);
   };
   sendBtn.onclick = () => {
-    const record = getSelected();
-    if (!record) { status.textContent = 'Hãy chọn một chân có net trước.'; return; }
-    void send(snapshot());
+    if (!getSelected()) { status.textContent = 'Hãy chọn một chân có net trước.'; return; }
+    if (!link?.ready || !live(link)) { status.textContent = 'Bấm Kết nối MCP và chờ đồng bộ xong.'; return; }
+    send(true);
   };
   boardStore.subscribe(show);
   show();
