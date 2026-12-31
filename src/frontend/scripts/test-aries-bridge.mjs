@@ -20,8 +20,7 @@ const { installAriesBridge, compactNetRows } = await import('../src/aries-bridge
 hooks.deregister();
 
 const token = 't'.repeat(43);
-const full = 'Kết nối MCP · toàn bo';
-const limited = 'Kết nối MCP · chỉ chân đang chọn';
+const connect = 'Kết nối MCP';
 function board(count = 2, net = 'ĐIỆN') {
   const pins = Array.from({ length: count }, (_, i) => ({
     name: '', number: String(i + 1), net, side: 'top', position: { x: i, y: 2 },
@@ -47,23 +46,32 @@ function setup(t, raw, options = {}) {
     activeTab: { id: 1, fileName: 'A.tvw' }, activeTabId: 1, board: raw, rawBoard: raw,
     selection: {}, subscribe(fn) { this.notify = fn; }, openBoardEntries: () => [],
   });
-  let expire;
+  let expire, mode, retries = 0;
   t.mock.method(globalThis, 'setTimeout', fn => { expire = fn; return 1; });
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const path = new URL(url).pathname, body = JSON.parse(init.body);
     calls.push({ path, body });
     if (path === '/bridge/session') {
-      const mode = options.oldServer ? undefined : body.mode;
+      if (options.holdSession) await options.holdSession;
+      if (options.oldServer && body.mode === 'auto')
+        return Response.json({ code: 'INVALID_SESSION_MODE' }, { status: 400 });
+      mode = body.mode;
       return Response.json({ status: 'OK', session_token: token, expires_seconds: 600,
-        board_context: true, measurement_links: true, net_index: !mode, mode });
+        board_context: true, measurement_links: true, net_index: mode === 'auto', net_index_chunks: true, mode });
     }
     if (path === '/bridge/net-index') {
+      if (options.holdIndex) await options.holdIndex;
       if (options.capacity) return Response.json({ code: 'NET_INDEX_CAPACITY' }, { status: 429 });
-      return Response.json({ status: 'OK', nets: 1, pins: body.rows.length });
+      if (options.rejectBoard) return Response.json({ code: 'BOARD_CHANGED_OR_NOT_SYNCED' }, { status: 409 });
+      if (body.offset && retries++ < (options.failures ?? 0)) throw new TypeError('network');
+      const pins = (body.offset ?? 0) + body.rows.length;
+      return Response.json({ status: 'OK', nets: 1, pins, complete: !body.total || pins === body.total,
+        board_fingerprint: body.board_fingerprint });
     }
     assert.equal(path, '/bridge/selection');
     if (body.board && options.hold) await options.hold;
-    return Response.json({ status: 'OK', received: true, mode: 'selection_only',
+    if (body.mode && !options.badFallback) mode = body.mode;
+    return Response.json({ status: 'OK', received: true, mode, net_index_ready: false,
       board_fingerprint: options.badAck ? 'b'.repeat(64) : body.board?.fingerprint });
   });
   const find = key => elements.find(el => el.id === key || el.textContent === key);
@@ -78,16 +86,22 @@ function setup(t, raw, options = {}) {
   return { calls, find, click, select, expire: () => expire() };
 }
 
-test('14,001 rows: no implicit transfer, explicit consent, bound selection and clear', async t => {
-  const { calls, click, find, select } = setup(t, board(14001, 'V'));
+test('50,000 rows: one click, complete ordered packets, then only live selection', async t => {
+  const raw = board(50000, 'V');
+  const { calls, click, find, select } = setup(t, raw);
   await select(0);
-  await click(full);
-  assert.match(find('state').textContent, /14\.000/);
   assert.deepEqual(calls, []);
   assert.deepEqual(copies, []);
-  await click(limited);
-  assert.deepEqual(calls.map(c => c.path), ['/bridge/session', '/bridge/selection']);
-  assert.deepEqual(calls[0].body, { mode: 'selection_only' });
+  assert.equal(find('Kết nối MCP · toàn bo'), undefined);
+  assert.equal(find('Kết nối MCP · chỉ chân đang chọn'), undefined);
+  await click(connect);
+  assert.deepEqual(calls[0].body, { mode: 'auto' });
+  const packets = calls.filter(c => c.body.rows).map(c => c.body);
+  assert.deepEqual(packets.map(p => p.offset), [0, 14000, 28000, 42000]);
+  assert.ok(packets.every(p => p.total === 50000 && p.rows.length <= 14000 &&
+    Buffer.byteLength(JSON.stringify(p)) <= 768 * 1024 && p.session_token === token &&
+    p.board_fingerprint === calls[1].body.board.fingerprint));
+  assert.deepEqual(packets.flatMap(p => p.rows), compactNetRows(raw));
   const sent = calls[1].body;
   assert.deepEqual(Object.keys(sent).sort(), ['board', 'selection', 'session_token']);
   assert.match(sent.board.fingerprint, /^[a-f0-9]{64}$/);
@@ -95,8 +109,8 @@ test('14,001 rows: no implicit transfer, explicit consent, bound selection and c
   assert.deepEqual(sent.selection, { component: 'U2', pin: '1', net: 'V', side: 'BOTTOM',
     source: 'boardripper-lite-user-selection' });
   assert.deepEqual(copies, [token]);
-  assert.match(find('scope').textContent, /Không tra cứu toàn bo/);
-  assert.equal(find('Đồng bộ net/chân').hidden, true);
+  assert.match(find('state').textContent, /100%.*50000 chân/);
+  assert.equal(find('Đồng bộ net/chân'), undefined);
   await select(1);
   assert.equal(calls.at(-1).body.selection.pin, '2');
   await select(null);
@@ -105,12 +119,12 @@ test('14,001 rows: no implicit transfer, explicit consent, bound selection and c
   await select(0);
   assert.equal(calls.at(-1).body.board, null);
   assert.equal(find('token').textContent, '');
-  assert.ok(calls.every(c => !c.body.rows));
+  assert.equal(calls.filter(c => c.body.rows).length, 4);
 });
 
 test('14,000 rows still sync once; subsequent changes only send selection', async t => {
   const { calls, click, select } = setup(t, board(14000, 'V'));
-  await click(full);
+  await click(connect);
   assert.equal(calls[2].body.rows.length, 14000);
   assert.equal(calls[2].body.board_fingerprint, calls[1].body.board.fingerprint);
   assert.deepEqual(copies, [token]);
@@ -132,33 +146,70 @@ for (const extra of [0, 1]) test('UTF-8 envelope at 768 KiB + ' + extra, async t
   }
   assert.equal(Buffer.byteLength(envelope()), target);
   assert.ok(envelope().length < 768 * 1024);
-  const { calls, click, find } = setup(t, raw);
-  await click(full);
-  if (!extra) {
-    assert.equal(calls.at(-1).path, '/bridge/net-index');
-    assert.deepEqual(copies, [token]);
-    return;
-  }
-  assert.match(find('state').textContent, /768 KiB/);
-  assert.deepEqual(calls.map(c => c.path), ['/bridge/session']);
-  assert.deepEqual(copies, []);
-  await click(limited);
-  assert.equal(calls.at(-1).body.selection, null);
-  assert.ok(calls.every(c => !c.body.rows));
+  const { calls, click } = setup(t, raw);
+  await click(connect);
+  const packets = calls.filter(c => c.body.rows).map(c => c.body);
+  assert.equal(packets.length, extra ? 2 : 1);
+  assert.ok(packets.every(p => Buffer.byteLength(JSON.stringify(p)) <= 768 * 1024));
+  assert.deepEqual(packets.flatMap(p => p.rows), compactNetRows(raw));
   assert.deepEqual(copies, [token]);
 });
 
-test('server capacity error does not automatically downgrade or expose the token', async t => {
-  const { calls, click, find } = setup(t, board(), { capacity: true });
-  await click(full);
-  assert.equal(find('token').textContent, '');
-  assert.deepEqual(copies, []);
-  assert.equal(calls.length, 3);
+test('capacity triggers an acknowledged one-way downgrade on the same session', async t => {
+  const { calls, click, find, select } = setup(t, board(), { capacity: true });
+  await select(0);
+  await click(connect);
   assert.match(find('state').textContent, /đã đủ/);
-  await click(limited);
-  assert.equal(calls.filter(c => c.body.mode === 'selection_only').length, 1);
-  assert.equal(calls.filter(c => c.body.rows).length, 1);
+  assert.match(find('scope').textContent, /Không tra cứu toàn bo/);
+  assert.equal(calls.at(-1).body.mode, 'selection_only');
+  assert.equal(calls.at(-1).body.selection.pin, '1');
   assert.deepEqual(copies, [token]);
+  await select(1);
+  assert.equal(calls.at(-1).body.selection.pin, '2');
+  assert.equal(calls.filter(c => c.body.rows).length, 1);
+});
+
+for (const failures of [1, 2]) test('retry only lost packet, failures=' + failures, async t => {
+  const { calls, click, find } = setup(t, board(14001, 'V'), { failures });
+  await click(connect);
+  const packets = calls.filter(c => c.body.rows);
+  assert.deepEqual(packets.map(c => c.body.offset), [0, 14000, 14000]);
+  assert.deepEqual(packets[1], packets[2]);
+  assert.equal(calls.at(-1).body.mode === 'selection_only', failures === 2);
+  assert.equal(find('state').textContent.includes('100%'), failures === 1);
+  assert.deepEqual(copies, [token]);
+});
+
+test('local row limit goes straight to limited mode', async t => {
+  const { calls, click, find } = setup(t, board(100001, 'V'));
+  await click(connect);
+  assert.equal(calls[0].body.mode, 'selection_only');
+  assert.equal(calls.length, 2);
+  assert.match(find('state').textContent, /100\.000/);
+  assert.deepEqual(copies, [token]);
+});
+
+test('old receiver can still acknowledge a limited session', async t => {
+  const { calls, click } = setup(t, board(), { oldServer: true });
+  await click(connect);
+  assert.deepEqual(calls.map(c => c.body.mode), ['auto', 'selection_only', undefined]);
+  assert.deepEqual(copies, [token]);
+});
+
+test('stop while uploading blocks subsequent packets, fallback and clipboard', async t => {
+  const { promise, resolve } = Promise.withResolvers();
+  const { calls, click, find } = setup(t, board(14001, 'V'), { holdIndex: promise });
+  const pending = click(connect);
+  for (let i = 0; i < 10000 && calls.length < 3; i++) await tick();
+  assert.match(find('state').textContent, /gói 1\/2/);
+  assert.deepEqual(copies, []);
+  click('Ngừng chia sẻ');
+  resolve();
+  await pending;
+  await tick();
+  assert.equal(calls.length, 4);
+  assert.equal(calls.at(-1).body.board, null);
+  assert.deepEqual(copies, []);
 });
 
 test('missing identity blocks both modes before any request', async t => {
@@ -166,24 +217,23 @@ test('missing identity blocks both modes before any request', async t => {
   // A fresh raw reference invalidates the already scheduled fingerprint.
   store.rawBoard = store.board = { ...board(), parts: [] };
   store.notify();
-  await click(limited);
-  await click(full);
+  await click(connect);
   assert.deepEqual(calls, []);
   assert.deepEqual(copies, []);
 });
 
-for (const fault of ['oldServer', 'badAck']) test('fail closed on ' + fault, async t => {
-  const { calls, click, find } = setup(t, board(), { [fault]: true });
-  await click(limited);
+for (const fault of ['rejectBoard', 'badAck', 'badFallback']) test('fail closed on ' + fault, async t => {
+  const { calls, click, find } = setup(t, board(), { [fault]: true, capacity: fault === 'badFallback' });
+  await click(connect);
   assert.equal(find('token').textContent, '');
   assert.deepEqual(copies, []);
-  assert.equal(calls.filter(c => c.body.board).length, fault === 'oldServer' ? 0 : 1);
+  assert.equal(calls.filter(c => c.body.mode === 'selection_only').length, fault === 'badFallback' ? 1 : 0);
 });
 
 test('revision changes during publish: no stale code, revoke without sending new board', async t => {
   const { promise, resolve } = Promise.withResolvers();
   const { calls, click, find } = setup(t, board(), { hold: promise });
-  const connecting = click(limited);
+  const connecting = click(connect);
   for (let i = 0; i < 1000 && calls.length < 2; i++) await tick();
   assert.equal(calls.length, 2);
   assert.deepEqual(copies, []);
@@ -200,10 +250,10 @@ test('revision changes during publish: no stale code, revoke without sending new
 
 test('expiry clears the token and stops automatic sends', async t => {
   const { calls, click, find, expire, select } = setup(t, board());
-  await click(limited);
+  await click(connect);
   expire();
   await select(1);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.equal(find('token').textContent, '');
   assert.match(find('state').textContent, /hết hạn/);
 });
@@ -215,7 +265,7 @@ test('empty index still supports explicit resends and stays local before pairing
   await select(0);
   click('Gửi chân đã chọn');
   assert.deepEqual(calls, []);
-  await click(limited);
+  await click(connect);
   click('Gửi chân đã chọn');
   await tick();
   assert.equal(calls.length, 3);
@@ -226,20 +276,20 @@ test('empty index still supports explicit resends and stays local before pairing
 
 test('same filename on a new tab requires fresh consent', async t => {
   const { calls, click, find, select } = setup(t, board());
-  await click(limited);
+  await click(connect);
   store.activeTabId = 2;
   store.activeTab = { id: 2, fileName: 'A.tvw' };
   store.notify();
   await select(1);
   assert.equal(find('token').textContent, '');
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.deepEqual(calls.at(-1).body, { session_token: token, board: null, selection: null });
 });
 
 test('selection changed during pairing is sent only after the initial acknowledgment', async t => {
   const { promise, resolve } = Promise.withResolvers();
   const { calls, click, select } = setup(t, board(), { hold: promise });
-  const pending = click(limited);
+  const pending = click(connect);
   for (let i = 0; i < 1000 && calls.length < 2; i++) await tick();
   await select(0);
   await select(1);
@@ -248,6 +298,19 @@ test('selection changed during pairing is sent only after the initial acknowledg
   resolve();
   await pending;
   await tick();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.equal(calls.at(-1).body.selection.pin, '2');
+});
+
+test('stop while waiting for session creation sends no board data', async t => {
+  const { promise, resolve } = Promise.withResolvers();
+  const { calls, click, find } = setup(t, board(), { holdSession: promise });
+  const pending = click(connect);
+  for (let i = 0; i < 1000 && !calls.length; i++) await tick();
+  assert.equal(find('Ngừng chia sẻ').hidden, false);
+  click('Ngừng chia sẻ');
+  resolve();
+  await pending;
+  assert.deepEqual(calls.map(c => c.path), ['/bridge/session']);
+  assert.deepEqual(copies, []);
 });
