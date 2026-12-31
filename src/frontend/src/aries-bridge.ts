@@ -20,7 +20,7 @@ type BridgeRecord = {
   source: 'boardripper-lite-user-selection';
 };
 type Mode = 'full' | 'selection_only';
-type Pairing = { mode?: 'selection_only'; session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean; net_index?: boolean };
+type Pairing = { status: string; mode?: 'selection_only'; session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean; net_index?: boolean };
 type ActiveBoard = { id: string; file_name: string; revision: string | null };
 type Snapshot = { board: ActiveBoard | null; selection: BridgeRecord | null; raw: BoardData | null; tabId: number | null };
 
