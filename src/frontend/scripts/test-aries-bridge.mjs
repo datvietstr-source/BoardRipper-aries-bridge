@@ -1,0 +1,253 @@
+// Node 24+ · node --test scripts/test-aries-bridge.mjs
+// Exercise the real bridge, UTF-8 serializer and fingerprint without a live receiver.
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { test } from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
+
+const hooks = registerHooks({
+  resolve(id, context, next) {
+    if (id === './aries-board-identity') return next(id + '.ts', context);
+    if (id === './store/board-store' || id === './clipboard') {
+      const source = 'export const boardStore = {}; export const copyText = async text => globalThis.copies.push(text)';
+      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+    }
+    return next(id, context);
+  },
+});
+const { boardStore: store } = await import('./store/board-store');
+const { installAriesBridge, compactNetRows } = await import('../src/aries-bridge.ts');
+hooks.deregister();
+
+const token = 't'.repeat(43);
+const full = 'Kết nối MCP · toàn bo';
+const limited = 'Kết nối MCP · chỉ chân đang chọn';
+function board(count = 2, net = 'ĐIỆN') {
+  const pins = Array.from({ length: count }, (_, i) => ({
+    name: '', number: String(i + 1), net, side: 'top', position: { x: i, y: 2 },
+  }));
+  return {
+    format: 'TVW', primarySide: 'bottom', outline: [], activeRevision: 1,
+    revisions: [{ index: 1, label: 'rev A' }],
+    parts: [{ name: 'U2', side: 'top', origin: { x: 1, y: 2 }, pins }],
+    nets: new Map([[net, { pinIndices: pins.map((_, pinIndex) => ({ partIndex: 0, pinIndex })) }]]),
+  };
+}
+
+function setup(t, raw, options = {}) {
+  const calls = [], elements = [];
+  const node = () => ({ style: {}, setAttribute() {}, appendChild() {}, attachShadow: node });
+  globalThis.document = {
+    body: node(), getElementById() { return null; },
+    createElement() { const el = node(); elements.push(el); return el; },
+  };
+  globalThis.copies = [];
+  globalThis.requestIdleCallback = fn => fn();
+  Object.assign(store, {
+    activeTab: { id: 1, fileName: 'A.tvw' }, activeTabId: 1, board: raw, rawBoard: raw,
+    selection: {}, subscribe(fn) { this.notify = fn; }, openBoardEntries: () => [],
+  });
+  let expire;
+  t.mock.method(globalThis, 'setTimeout', fn => { expire = fn; return 1; });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname, body = JSON.parse(init.body);
+    calls.push({ path, body });
+    if (path === '/bridge/session') {
+      const mode = options.oldServer ? undefined : body.mode;
+      return Response.json({ status: 'OK', session_token: token, expires_seconds: 600,
+        board_context: true, measurement_links: true, net_index: !mode, mode });
+    }
+    if (path === '/bridge/net-index') {
+      if (options.capacity) return Response.json({ code: 'NET_INDEX_CAPACITY' }, { status: 429 });
+      return Response.json({ status: 'OK', nets: 1, pins: body.rows.length });
+    }
+    assert.equal(path, '/bridge/selection');
+    if (body.board && options.hold) await options.hold;
+    return Response.json({ status: 'OK', received: true, mode: 'selection_only',
+      board_fingerprint: options.badAck ? 'b'.repeat(64) : body.board?.fingerprint });
+  });
+  const find = key => elements.find(el => el.id === key || el.textContent === key);
+  const click = key => find(key).onclick();
+  const select = async pinIndex => {
+    store.selection = pinIndex == null ? {} : { partIndex: 0, pinIndex };
+    store.notify();
+    await tick();
+  };
+  installAriesBridge();
+  click('open');
+  return { calls, find, click, select, expire: () => expire() };
+}
+
+test('14,001 rows: no implicit transfer, explicit consent, bound selection and clear', async t => {
+  const { calls, click, find, select } = setup(t, board(14001, 'V'));
+  await select(0);
+  await click(full);
+  assert.match(find('state').textContent, /14\.000/);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(copies, []);
+  await click(limited);
+  assert.deepEqual(calls.map(c => c.path), ['/bridge/session', '/bridge/selection']);
+  assert.deepEqual(calls[0].body, { mode: 'selection_only' });
+  const sent = calls[1].body;
+  assert.deepEqual(Object.keys(sent).sort(), ['board', 'selection', 'session_token']);
+  assert.match(sent.board.fingerprint, /^[a-f0-9]{64}$/);
+  assert.deepEqual(sent.board, { id: '1:1', file_name: 'A.tvw', revision: 'rev A', fingerprint: sent.board.fingerprint });
+  assert.deepEqual(sent.selection, { component: 'U2', pin: '1', net: 'V', side: 'BOTTOM',
+    source: 'boardripper-lite-user-selection' });
+  assert.deepEqual(copies, [token]);
+  assert.match(find('scope').textContent, /Không tra cứu toàn bo/);
+  assert.equal(find('Đồng bộ net/chân').hidden, true);
+  await select(1);
+  assert.equal(calls.at(-1).body.selection.pin, '2');
+  await select(null);
+  assert.equal(calls.at(-1).body.selection, null);
+  click('Ngừng chia sẻ');
+  await select(0);
+  assert.equal(calls.at(-1).body.board, null);
+  assert.equal(find('token').textContent, '');
+  assert.ok(calls.every(c => !c.body.rows));
+});
+
+test('14,000 rows still sync once; subsequent changes only send selection', async t => {
+  const { calls, click, select } = setup(t, board(14000, 'V'));
+  await click(full);
+  assert.equal(calls[2].body.rows.length, 14000);
+  assert.equal(calls[2].body.board_fingerprint, calls[1].body.board.fingerprint);
+  assert.deepEqual(copies, [token]);
+  await select(1);
+  assert.equal(calls.length, 4);
+  assert.equal(calls.at(-1).path, '/bridge/selection');
+});
+
+for (const extra of [0, 1]) test('UTF-8 envelope at 768 KiB + ' + extra, async t => {
+  const raw = board(10000, 'Điện');
+  const envelope = () => JSON.stringify({ session_token: token, board_fingerprint: 'f'.repeat(64),
+    rows: compactNetRows(raw) });
+  const target = 768 * 1024 + extra;
+  let remaining = target - Buffer.byteLength(envelope());
+  for (const pin of raw.parts[0].pins) {
+    const add = Math.min(remaining, 80);
+    pin.number += 'a'.repeat(add);
+    remaining -= add;
+  }
+  assert.equal(Buffer.byteLength(envelope()), target);
+  assert.ok(envelope().length < 768 * 1024);
+  const { calls, click, find } = setup(t, raw);
+  await click(full);
+  if (!extra) {
+    assert.equal(calls.at(-1).path, '/bridge/net-index');
+    assert.deepEqual(copies, [token]);
+    return;
+  }
+  assert.match(find('state').textContent, /768 KiB/);
+  assert.deepEqual(calls.map(c => c.path), ['/bridge/session']);
+  assert.deepEqual(copies, []);
+  await click(limited);
+  assert.equal(calls.at(-1).body.selection, null);
+  assert.ok(calls.every(c => !c.body.rows));
+  assert.deepEqual(copies, [token]);
+});
+
+test('server capacity error does not automatically downgrade or expose the token', async t => {
+  const { calls, click, find } = setup(t, board(), { capacity: true });
+  await click(full);
+  assert.equal(find('token').textContent, '');
+  assert.deepEqual(copies, []);
+  assert.equal(calls.length, 3);
+  assert.match(find('state').textContent, /đã đủ/);
+  await click(limited);
+  assert.equal(calls.filter(c => c.body.mode === 'selection_only').length, 1);
+  assert.equal(calls.filter(c => c.body.rows).length, 1);
+  assert.deepEqual(copies, [token]);
+});
+
+test('missing identity blocks both modes before any request', async t => {
+  const { calls, click } = setup(t, board(), {});
+  // A fresh raw reference invalidates the already scheduled fingerprint.
+  store.rawBoard = store.board = { ...board(), parts: [] };
+  store.notify();
+  await click(limited);
+  await click(full);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(copies, []);
+});
+
+for (const fault of ['oldServer', 'badAck']) test('fail closed on ' + fault, async t => {
+  const { calls, click, find } = setup(t, board(), { [fault]: true });
+  await click(limited);
+  assert.equal(find('token').textContent, '');
+  assert.deepEqual(copies, []);
+  assert.equal(calls.filter(c => c.body.board).length, fault === 'oldServer' ? 0 : 1);
+});
+
+test('revision changes during publish: no stale code, revoke without sending new board', async t => {
+  const { promise, resolve } = Promise.withResolvers();
+  const { calls, click, find } = setup(t, board(), { hold: promise });
+  const connecting = click(limited);
+  for (let i = 0; i < 1000 && calls.length < 2; i++) await tick();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(copies, []);
+  store.rawBoard = store.board = { ...board(), activeRevision: 2, revisions: [{ index: 2, label: 'rev B' }] };
+  store.notify();
+  resolve();
+  await connecting;
+  await tick();
+  assert.equal(find('token').textContent, '');
+  assert.deepEqual(copies, []);
+  assert.equal(calls.at(-1).body.board, null);
+  assert.equal(calls.filter(c => c.body.board).length, 1);
+});
+
+test('expiry clears the token and stops automatic sends', async t => {
+  const { calls, click, find, expire, select } = setup(t, board());
+  await click(limited);
+  expire();
+  await select(1);
+  assert.equal(calls.length, 2);
+  assert.equal(find('token').textContent, '');
+  assert.match(find('state').textContent, /hết hạn/);
+});
+
+test('empty index still supports explicit resends and stays local before pairing', async t => {
+  const raw = board();
+  raw.nets.clear();
+  const { calls, click, select, find } = setup(t, raw);
+  await select(0);
+  click('Gửi chân đã chọn');
+  assert.deepEqual(calls, []);
+  await click(limited);
+  click('Gửi chân đã chọn');
+  await tick();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2].body, calls[1].body);
+  assert.equal(calls[2].body.selection.net, 'ĐIỆN');
+  assert.match(find('scope').textContent, /Không tra cứu toàn bo/);
+});
+
+test('same filename on a new tab requires fresh consent', async t => {
+  const { calls, click, find, select } = setup(t, board());
+  await click(limited);
+  store.activeTabId = 2;
+  store.activeTab = { id: 2, fileName: 'A.tvw' };
+  store.notify();
+  await select(1);
+  assert.equal(find('token').textContent, '');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.at(-1).body, { session_token: token, board: null, selection: null });
+});
+
+test('selection changed during pairing is sent only after the initial acknowledgment', async t => {
+  const { promise, resolve } = Promise.withResolvers();
+  const { calls, click, select } = setup(t, board(), { hold: promise });
+  const pending = click(limited);
+  for (let i = 0; i < 1000 && calls.length < 2; i++) await tick();
+  await select(0);
+  await select(1);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(copies, []);
+  resolve();
+  await pending;
+  await tick();
+  assert.equal(calls.length, 3);
+  assert.equal(calls.at(-1).body.selection.pin, '2');
+});

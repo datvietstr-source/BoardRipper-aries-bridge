@@ -19,7 +19,8 @@ type BridgeRecord = {
   side: 'TOP' | 'BOTTOM' | 'UNKNOWN';
   source: 'boardripper-lite-user-selection';
 };
-type Pairing = { session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean; net_index?: boolean };
+type Mode = 'full' | 'selection_only';
+type Pairing = { mode?: 'selection_only'; session_token: string; expires_seconds: number; board_context?: boolean; measurement_links?: boolean; net_index?: boolean };
 type ActiveBoard = { id: string; file_name: string; revision: string | null };
 type Snapshot = { board: ActiveBoard | null; selection: BridgeRecord | null; raw: BoardData | null; tabId: number | null };
 
@@ -87,7 +88,7 @@ export function compactNetRows(board: BoardData): NetRow[] {
         && (part.type==='smd' || part.type==='throughhole') && part.pins.filter(p=>p.net===name).length===1
         && area>0 && Number.isFinite(pin.position.x) && Number.isFinite(pin.position.y) ? 'resistor' : 'pin';
       rows.push([name, component, label, side, kind, area]);
-      if (rows.length > MAX_INDEX_ROWS) throw new Error('Bo vượt giới hạn đồng bộ; em chưa gửi dữ liệu.');
+      if (rows.length > MAX_INDEX_ROWS) throw new Error('Bo vượt 14.000 bản ghi chân/net.');
     }
   }
   return rows;
@@ -99,13 +100,11 @@ export function getSelected(): BridgeRecord | null {
   if (!board || selection.partIndex == null || selection.pinIndex == null) return null;
   const part = board.parts[selection.partIndex];
   const pin = part?.pins[selection.pinIndex];
-  if (!part || !pin || !part.name || !pin.net) return null;
-  const pinId = String(pin.number || pin.name || '').trim();
-  if (!pinId) return null;
+  if (!part || part.hidden || !pin || !part.name || !pin.net) return null;
+  const component = part.name.trim(), pinId = pin.number.trim() || pin.name.trim(), net = pin.net.trim();
+  if (![component, pinId, net].every(safeIndexText)) return null;
   return {
-    component: part.name.trim(),
-    pin: pinId,
-    net: pin.net.trim(),
+    component, pin: pinId, net,
     side: bridgeSide(pin.side, board.primarySide),
     source: 'boardripper-lite-user-selection'
   };
@@ -121,13 +120,23 @@ async function postJson(path: string, payload: object): Promise<any> {
     signal: AbortSignal.timeout(path === '/bridge/session' ? 85_000 : 25_000)
   });
   const text = await response.text();
-  if (!response.ok) throw new Error(`Máy chủ báo HTTP ${response.status}.`);
+  if (!response.ok) {
+    if (path === '/bridge/net-index') {
+      if (response.status === 413) throw new Error('Máy chủ từ chối chỉ mục quá lớn (tối đa 768 KiB).');
+      if (response.status === 429) {
+        let failure;
+        try { failure = JSON.parse(text); } catch { /* Keep HTTP status for non-JSON errors. */ }
+        if (failure?.code === 'NET_INDEX_CAPACITY') throw new Error('Máy chủ đã đủ số bo đồng bộ cùng lúc.');
+      }
+    }
+    throw new Error(`Máy chủ báo HTTP ${response.status}.`);
+  }
   return JSON.parse(text);
 }
 
 // Calling write() on the click preserves the browser's user gesture while
 // the receiver creates and synchronizes the session. No clipboard text is
-// produced unless the board and its index have both been acknowledged.
+// produced until the receiver acknowledges the requested scope.
 function reserveSessionClipboard() {
   if (typeof ClipboardItem !== 'function' || !navigator.clipboard?.write) return null;
   let resolve!: (blob: Blob) => void, reject!: (reason: Error) => void;
@@ -154,7 +163,7 @@ export function installAriesBridge(): void {
       border-radius:9px;padding:9px;font-size:13px;}
     button:disabled {opacity:.5}
     #panel {background:#09192d;border:1px solid #2e6899;padding:12px;border-radius:12px;
-      width:min(300px,calc(100vw - 40px));box-shadow:0 4px 20px #0009;}
+      max-height:calc(100dvh - 96px);overflow:auto;width:min(300px,calc(100vw - 40px));box-shadow:0 4px 20px #0009;}
     .line {display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
     #state {font-size:12px;white-space:pre-wrap;word-break:break-word;margin-top:8px;}
     #selected {font-size:13px;word-break:break-word;}
@@ -175,7 +184,7 @@ export function installAriesBridge(): void {
   heading.textContent = 'Trợ Lý Bo Mạch · Net/chân';
   panel.appendChild(heading);
   const description = document.createElement('p');
-  description.textContent = 'Bấm Kết nối MCP để chia sẻ tạm tên file, revision, dấu nhận diện bo, tên net và nhãn/mặt chân của bo đang mở. Không gửi file bo, tọa độ hay sơ đồ.';
+  description.textContent = 'Khi bấm kết nối, bạn đồng ý gửi cho máy chủ MCP tên file, ID, revision và dấu nhận diện bo. Máy chủ nhận chân đang chọn (linh kiện, số chân, net, mặt bo) ngay và mỗi khi bạn đổi lựa chọn, tối đa 10 phút. Toàn bo gửi thêm chỉ mục net/chân. Không gửi file, tọa độ hay sơ đồ.';
   description.style.fontSize = '12px';
   panel.appendChild(description);
   const active = document.createElement('div');
@@ -197,8 +206,15 @@ export function installAriesBridge(): void {
   copyBtn.textContent = 'Sao chép chân/net';
   controls.appendChild(copyBtn);
   const pairBtn = document.createElement('button');
-  pairBtn.textContent = 'Kết nối MCP';
+  pairBtn.textContent = 'Kết nối MCP · toàn bo';
   controls.appendChild(pairBtn);
+  const pinBtn = document.createElement('button');
+  pinBtn.textContent = 'Kết nối MCP · chỉ chân đang chọn';
+  controls.appendChild(pinBtn);
+  const stopBtn = document.createElement('button');
+  stopBtn.textContent = 'Ngừng chia sẻ';
+  stopBtn.hidden = true;
+  controls.appendChild(stopBtn);
   const sendBtn = document.createElement('button');
   sendBtn.textContent = 'Gửi chân đã chọn';
   controls.appendChild(sendBtn);
@@ -207,6 +223,13 @@ export function installAriesBridge(): void {
   indexBtn.title = 'Gửi tạm tên net và chân đã giải mã đi kèm với phiên; không gửi file bo.';
   indexBtn.hidden = true;
   controls.appendChild(indexBtn);
+  const scope = document.createElement('p');
+  scope.id = 'scope';
+  scope.style.fontSize = '12px';
+  scope.setAttribute('role', 'status');
+  const limits = 'Chế độ chỉ chân đang chọn không hỗ trợ tra cứu toàn bo, liệt kê chân cùng net hoặc đề xuất điểm đo.';
+  scope.textContent = limits;
+  panel.appendChild(scope);
   const token = document.createElement('div');
   token.id = 'token';
   panel.appendChild(token);
@@ -216,7 +239,7 @@ export function installAriesBridge(): void {
   panel.appendChild(tokenCopyBtn);
   const alwaysOnNote = document.createElement('p');
   alwaysOnNote.style.fontSize = '12px';
-  alwaysOnNote.textContent = 'Bridge luôn bật. Mã phiên tự sao chép khi đồng bộ xong. Chỉ dán vào cuộc chat Trợ lý Bo Mạch. Khi đổi bo hoặc revision, cần kết nối phiên mới.';
+  alwaysOnNote.textContent = 'Mã phiên tự sao chép sau khi xác nhận. Chỉ dán vào chat Trợ lý Bo Mạch. Đóng menu vẫn chia sẻ. Đổi bo hoặc revision cần kết nối lại.';
   panel.appendChild(alwaysOnNote);
   const status = document.createElement('div');
   status.id = 'state';
@@ -230,15 +253,15 @@ export function installAriesBridge(): void {
   document.body.appendChild(holder);
 
   type Link = {
-    token: string; expires: number; boardEpoch: number; signature: string | null;
-    capabilities: Pairing; ready: boolean; io: Promise<void>; lastSent: string;
+    mode: Mode; token: string; expires: number; boardEpoch: number; signature: string; rows: NetRow[] | null;
+    published: boolean; ready: boolean; io: Promise<void>; lastSent: string;
     summary: string; expiryTimer?: ReturnType<typeof setTimeout>;
   };
   let link: Link | null = null;
   let connecting = false;
   let boardEpoch = 0;
   let lastBoard: Snapshot | null = null;
-  type Prepared = { rows: NetRow[]; signature: string | null; error?: string };
+  type Prepared = { rows: NetRow[]; signature: string | null; indexError?: string };
   let prepared: { start: () => void; result: Promise<Prepared> } | null = null;
   const noIndex: Prepared = { rows: [], signature: null };
   // Build the local electrical index as soon as a board appears, even if
@@ -257,19 +280,24 @@ export function installAriesBridge(): void {
       started = true;
       if (epoch !== boardEpoch) { finish(noIndex); return; }
       void (async () => {
+        // Identity is mandatory even when the optional electrical index fails.
+        const signature = await measurementBoardFingerprint(raw!).catch(() => null);
+        if (epoch !== boardEpoch) { finish(noIndex); return; }
+        if (!signature) {
+          localReady.textContent = 'Chưa tạo được dấu nhận diện của bo. Không thể kết nối MCP.';
+          finish(noIndex);
+          return;
+        }
         try {
           const rows = compactNetRows(board!);
           if (!rows.length) throw new Error('Bo này không có net/chân hợp lệ để đồng bộ.');
-          const signature = await measurementBoardFingerprint(raw!);
-          if (!signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
-          if (epoch !== boardEpoch) { finish(noIndex); return; }
           const nets = new Set(rows.map(row => row[0])).size;
           localReady.textContent = `Đã nhận ${nets} net / ${rows.length} chân trên máy.`;
           finish({ rows, signature });
         } catch (e) {
-          const error = e instanceof Error ? e.message : 'Chưa đọc được net/chân.';
-          if (epoch === boardEpoch) localReady.textContent = error;
-          finish({ ...noIndex, error });
+          const indexError = e instanceof Error ? e.message : 'Chưa đọc được net/chân.';
+          localReady.textContent = indexError + ' Có thể kết nối chỉ chia sẻ chân đang chọn.';
+          finish({ rows: [], signature, indexError });
         }
       })();
     }
@@ -289,23 +317,34 @@ export function installAriesBridge(): void {
     const old = link;
     link = null;
     if (old?.expiryTimer) clearTimeout(old.expiryTimer);
-    if (revoke && old?.capabilities.board_context && Date.now() < old.expires) {
+    if (revoke && old?.published && Date.now() < old.expires) {
       // After pending writes, clear old context so an old code cannot resolve
       // the old board as the active board when the viewer changed tabs.
       void old.io.then(() => postJson('/bridge/selection', {
         session_token: old.token, board: null, selection: null,
       })).catch(() => {});
     }
+    openBtn.textContent = 'Menu Trợ Lý';
+    scope.textContent = limits;
+    stopBtn.hidden = true;
     token.textContent = '';
     tokenCopyBtn.hidden = true;
     indexBtn.hidden = true;
     status.textContent = message;
   };
-  const selectionPayload = (current: Link, state: Snapshot) => {
-    const board = state.board && current.signature ? { ...state.board, fingerprint: current.signature } : state.board;
-    return { session_token: current.token, selection: state.selection,
-      ...(current.capabilities.board_context ? { board } : {}) };
-  };
+  async function publishSelection(current: Link, state: Snapshot) {
+    if (!state.board) throw new Error('Thiếu dấu nhận diện bo.');
+    current.published = true;
+    const ack = await postJson('/bridge/selection', {
+      session_token: current.token, selection: state.selection,
+      board: { ...state.board, fingerprint: current.signature },
+    });
+    check(current);
+    if (ack?.status !== 'OK' || ack.received !== true ||
+        (current.mode === 'selection_only' &&
+         (ack.mode !== current.mode || ack.board_fingerprint !== current.signature)))
+      throw new Error('Máy chủ chưa xác nhận bo và phạm vi chia sẻ.');
+  }
   // Serialize selections and coalesce queued clicks without recomputing or
   // resending the index. A new board is never uploaded under the old code.
   const send = (force = false) => {
@@ -314,12 +353,14 @@ export function installAriesBridge(): void {
     current.io = current.io.then(async () => {
       if (!live(current) || !current.ready) return;
       const state = snapshot(), key = keyFor(state.selection);
-      if (!current.capabilities.board_context && !state.selection) return;
       if (!force && key === current.lastSent) return;
+      await publishSelection(current, state);
       current.lastSent = key;
-      await postJson('/bridge/selection', selectionPayload(current, state));
+      if (force) status.textContent = 'Đã gửi chân đang chọn.';
     }).catch(() => {
-      if (live(current)) status.textContent = 'Chưa gửi được chân đang chọn. Thử lại bằng nút Gửi chân đã chọn.';
+      // The write may have arrived even when its response was lost.
+      current.lastSent = '';
+      if (live(current)) status.textContent = 'Chưa xác nhận thay đổi. MCP có thể còn chân cũ. Chọn lại chân hoặc ngừng chia sẻ.';
     });
   };
   const show = () => {
@@ -327,7 +368,8 @@ export function installAriesBridge(): void {
     const { board, selection: record } = state;
     active.textContent = board ? `Bo đang mở: ${board.file_name} · ${board.revision ?? 'chưa xác minh revision'}` : 'Chưa mở boardview';
     selected.textContent = record ? `${record.component} · ${record.pin} · ${record.net} · ${record.side}` : 'Chưa chọn chân hợp lệ';
-    const changed = !lastBoard || lastBoard.raw !== state.raw || lastBoard.tabId !== state.tabId || lastBoard.board?.id !== board?.id;
+    const changed = !lastBoard || lastBoard.raw !== state.raw || lastBoard.tabId !== state.tabId || lastBoard.board?.id !== board?.id ||
+      lastBoard.board?.file_name !== board?.file_name || lastBoard.board?.revision !== board?.revision;
     const previous = lastBoard?.selection ?? null;
     lastBoard = state;
     if (changed) {
@@ -344,45 +386,38 @@ export function installAriesBridge(): void {
   async function synchronize(current: Link) {
     const work = current.io.then(async () => {
       check(current);
-      const state = snapshot(), board = boardStore.board;
-      if (!state.board || !state.raw || !board) throw new Error('Hãy mở file boardview trước.');
-      const shouldIndex = current.capabilities.net_index === true && current.capabilities.board_context === true && current.capabilities.measurement_links === true;
-      const local = prepared;
-      local?.start();
-      const index = shouldIndex ? await (local?.result ?? Promise.resolve(noIndex)) : noIndex;
-      check(current);
-      if (shouldIndex && (index.error || !index.signature)) throw new Error(index.error ?? 'Chưa có dữ liệu net/chân cho bo này.');
-      if (current.capabilities.board_context && current.capabilities.measurement_links) {
-        current.signature = index.signature ?? await measurementBoardFingerprint(state.raw);
-        check(current);
-        if (!current.signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
-        const entry = boardStore.openBoardEntries().find(e => e.active);
-        if (entry) rememberMeasurementBoard(current.signature, { ...entry, revisionIndex: state.raw.activeRevision ?? null });
-      }
-      const rows = shouldIndex ? index.rows : [];
-      const payload = { session_token: current.token, board_fingerprint: current.signature, rows };
-      if (shouldIndex && new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_INDEX_BODY)
-        throw new Error('Dữ liệu vượt dung lượng đồng bộ. Chưa gửi chỉ mục.');
-      check(current);
       const sending = snapshot();
-      if (current.capabilities.board_context || sending.selection)
-        await postJson('/bridge/selection', selectionPayload(current, sending));
+      if (!sending.board || !sending.raw) throw new Error('Hãy mở file boardview trước.');
+      // Count the exact JSON envelope in UTF-8, including the real token.
+      const payload = current.rows ? {
+        session_token: current.token, board_fingerprint: current.signature, rows: current.rows,
+      } : null;
+      if (payload && new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_INDEX_BODY)
+        throw new Error('Chỉ mục vượt 768 KiB. Chưa gửi dữ liệu bo. Hãy chọn kết nối chỉ chân đang chọn.');
+      await publishSelection(current, sending);
       check(current);
       current.lastSent = keyFor(sending.selection);
-      if (shouldIndex) {
+      if (payload) {
         const result = await postJson('/bridge/net-index', payload);
         check(current);
-        if (!Number.isSafeInteger(result?.nets) || result.nets < 1 || !Number.isSafeInteger(result?.pins) || result.pins < 1)
+        if (result?.status !== 'OK' || result.nets !== new Set(payload.rows.map(row => row[0])).size ||
+            result.pins !== payload.rows.length || !result.pins)
           throw new Error('Máy chủ chưa xác nhận dữ liệu net/chân.');
         current.summary = `Đã đồng bộ ${result.nets} net / ${result.pins} chân.`;
       } else {
-        current.summary = 'Máy chủ chỉ nhận chân đang chọn, chưa hỗ trợ đồng bộ tất cả net/chân.';
+        current.summary = 'Đã kết nối ở chế độ chỉ chân đang chọn.';
       }
+      const entry = boardStore.openBoardEntries().find(e => e.active);
+      if (entry) rememberMeasurementBoard(current.signature, { ...entry, revisionIndex: sending.raw.activeRevision ?? null });
       current.ready = true;
     });
     current.io = work.catch(() => {});
     await work;
     check(current);
+    openBtn.textContent = current.mode === 'selection_only' ? 'Menu Trợ Lý · Đang chia sẻ chân' : 'Menu Trợ Lý · Đang chia sẻ toàn bo';
+    scope.textContent = current.mode === 'selection_only'
+      ? 'Đang chia sẻ riêng chân đang chọn. Không tra cứu toàn bo, liệt kê chân cùng net hoặc đề xuất điểm đo.'
+      : 'Đang chia sẻ toàn bo và chân đang chọn.';
     token.textContent = 'Mã phiên: ' + current.token;
     tokenCopyBtn.hidden = false;
     indexBtn.hidden = true;
@@ -400,10 +435,14 @@ export function installAriesBridge(): void {
   }
   const syncFailed = (current: Link | null, error: unknown, epoch: number) => {
     if (epoch !== boardEpoch || (current && !live(current))) return;
-    status.textContent = 'Chưa đồng bộ với MCP: ' +
-      (error instanceof Error && error.name !== 'TypeError' ? error.message : 'Không kết nối được máy chủ.') +
-      (current ? ' Bấm Đồng bộ net/chân để thử lại.' : ' Bấm Kết nối MCP để thử lại.');
-    indexBtn.hidden = !current;
+    const reason = error instanceof Error && error.name !== 'TypeError' ? error.message : 'Không kết nối được máy chủ.';
+    if (!current || !current.published || current.mode === 'selection_only') {
+      clearLink('Chưa kết nối MCP. ' + reason, true);
+      return;
+    }
+    status.textContent = 'Chưa đồng bộ toàn bo. ' + reason +
+      ' Thử lại hoặc bấm “Kết nối MCP · chỉ chân đang chọn” để tạo phiên riêng.';
+    indexBtn.hidden = false;
   };
 
   openBtn.onclick = () => { panel.hidden = !panel.hidden; show(); };
@@ -416,25 +455,44 @@ export function installAriesBridge(): void {
       status.textContent = 'Đã sao chép chân/net.';
     } catch { status.textContent = 'Trình duyệt không cho sao chép.'; }
   };
-  pairBtn.onclick = async () => {
+  stopBtn.onclick = () => clearLink('Đã dừng gửi. Mã cũ có thể còn hiệu lực đến khi hết hạn nếu mất kết nối.', true);
+  pairBtn.onclick = () => connect('full');
+  pinBtn.onclick = () => connect('selection_only');
+  async function connect(mode: Mode) {
     if (connecting) return;
     const state = snapshot();
     if (!state.raw || !state.board) { status.textContent = 'Chọn file boardview trước khi kết nối MCP.'; return; }
-    clearLink('Đang kết nối và đồng bộ net/chân…', true);
+    const limited = mode === 'selection_only';
+    clearLink(limited ? 'Đang kết nối chỉ chia sẻ chân đang chọn…' : 'Đang kết nối và đồng bộ toàn bo…', true);
     const epoch = boardEpoch, reserved = reserveSessionClipboard();
     let current: Link | null = null;
-    connecting = pairBtn.disabled = true;
+    connecting = pinBtn.disabled = pairBtn.disabled = true;
     try {
-      const data = await postJson('/bridge/session', {}) as Pairing;
+      const local = prepared;
+      local?.start();
+      const index = await (local?.result ?? noIndex);
       if (epoch !== boardEpoch) return;
-      if (typeof data.session_token !== 'string' || !/^[A-Za-z0-9_-]{20,256}$/.test(data.session_token)
+      if (!index.signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
+      if (!limited && index.indexError)
+        throw new Error(index.indexError + ' Hãy chọn kết nối chỉ chân đang chọn.');
+      const data = await postJson('/bridge/session', limited ? { mode } : {}) as Pairing;
+      if (epoch !== boardEpoch) return;
+      if (data?.status !== 'OK' || typeof data.session_token !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(data.session_token)
           || !Number.isFinite(data.expires_seconds) || data.expires_seconds <= 0)
         throw new Error('Dữ liệu phiên không hợp lệ.');
+      if (data.board_context !== true || data.measurement_links !== true)
+        throw new Error('Máy chủ chưa hỗ trợ nhận diện bo. Không gửi dữ liệu.');
+      if (limited && (data.mode !== 'selection_only' || data.net_index !== false))
+        throw new Error('Cần cập nhật máy chủ để dùng chế độ chỉ chân đang chọn. Không gửi dữ liệu.');
+      if (!limited && (data.mode !== undefined || data.net_index !== true))
+        throw new Error('Máy chủ không hỗ trợ toàn bo. Hãy chọn kết nối chỉ chân đang chọn.');
       const ttl = Math.min(data.expires_seconds * 1000, SESSION_TTL_MS);
       current = link = {
-        token: data.session_token, expires: Date.now() + ttl, boardEpoch: epoch,
-        signature: null, capabilities: data, ready: false, io: Promise.resolve(), lastSent: '', summary: '',
+        mode, token: data.session_token, expires: Date.now() + ttl, boardEpoch: epoch,
+        signature: index.signature, rows: limited ? null : index.rows,
+        published: false, ready: false, io: Promise.resolve(), lastSent: '', summary: '',
       };
+      stopBtn.hidden = false;
       const expiresLink = current;
       current.expiryTimer = setTimeout(() => {
         if (link === expiresLink) clearLink('Mã phiên đã hết hạn. Bấm Kết nối MCP để lấy mã mới.');
@@ -442,17 +500,17 @@ export function installAriesBridge(): void {
       await synchronize(current);
       await copySession(current, reserved);
     } catch (e) { syncFailed(current, e, epoch); }
-    finally { reserved?.cancel(); connecting = pairBtn.disabled = false; }
-  };
+    finally { reserved?.cancel(); connecting = pinBtn.disabled = pairBtn.disabled = false; }
+  }
   indexBtn.onclick = async () => {
     const current = link;
-    if (!current || !live(current) || connecting) return;
+    if (!current || current.mode !== 'full' || !live(current) || connecting) return;
     const reserved = reserveSessionClipboard();
-    connecting = pairBtn.disabled = indexBtn.disabled = true;
+    connecting = pinBtn.disabled = pairBtn.disabled = indexBtn.disabled = true;
     status.textContent = 'Đang kết nối và đồng bộ net/chân…';
     try { await synchronize(current); await copySession(current, reserved); }
     catch (e) { syncFailed(current, e, current.boardEpoch); }
-    finally { reserved?.cancel(); connecting = pairBtn.disabled = indexBtn.disabled = false; }
+    finally { reserved?.cancel(); connecting = pinBtn.disabled = pairBtn.disabled = indexBtn.disabled = false; }
   };
   tokenCopyBtn.onclick = async () => {
     const current = link;
