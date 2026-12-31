@@ -6,7 +6,7 @@
  */
 import { copyText } from './clipboard';
 import { boardStore } from './store/board-store';
-import type { BoardData } from './parsers/types';
+import type { BoardData, Pin } from './parsers/types';
 import { measurementBoardFingerprint, rememberMeasurementBoard } from './aries-board-identity';
 
 const RECEIVER = 'https://tro-ly-phan-cung-ai-mcp.onrender.com';
@@ -39,6 +39,13 @@ const MAX_INDEX_ROWS = 14000;
 const safeIndexText = (s: string) => s.length > 0 && s.length <= 100 &&
   [...s].every(ch=>ch.charCodeAt(0)>=32 && ch.charCodeAt(0)!==127);
 
+// Match the viewer's Top button, even when the file labels that side 'bottom'.
+function bridgeSide(side: Pin['side'], primarySide: BoardData['primarySide']): BridgeRecord['side'] {
+  if (side !== 'top' && side !== 'bottom') return 'UNKNOWN';
+  const top = primarySide === 'bottom' ? 'bottom' : 'top';
+  return side === top ? 'TOP' : 'BOTTOM';
+}
+
 /** Compact electrical names only. Coordinates, file bytes, schematic and geometry stay local. */
 export function compactNetRows(board: BoardData): NetRow[] {
   const rows: NetRow[] = [];
@@ -59,8 +66,8 @@ export function compactNetRows(board: BoardData): NetRow[] {
       const part = board.parts[partIndex], pin = part?.pins[pinIndex];
       if (!part || part.hidden || !pin || pin.net !== name) continue;
       const component = part.name.trim(), label = pin.number.trim() || pin.name.trim();
-      if (!safeIndexText(component) || !safeIndexText(label) ||
-          (pin.side !== 'top' && pin.side !== 'bottom')) continue;
+      const side = bridgeSide(pin.side, board.primarySide);
+      if (!safeIndexText(component) || !safeIndexText(label) || side === 'UNKNOWN') continue;
       const box = pin.padBounds;
       const derivedArea = box ? (box.maxX-box.minX)*(box.maxY-box.minY) : 0;
       // Only a coarse, non-spatial ranking derived from the visible pad.
@@ -79,7 +86,6 @@ export function compactNetRows(board: BoardData): NetRow[] {
         /^(?:R|NR|PR)[_.-]?\d+[A-Z]?$/i.test(component) && part.pins.length===2
         && (part.type==='smd' || part.type==='throughhole') && part.pins.filter(p=>p.net===name).length===1
         && area>0 && Number.isFinite(pin.position.x) && Number.isFinite(pin.position.y) ? 'resistor' : 'pin';
-      const side=(pin.side==='top')===(board.primarySide!=='bottom')?'TOP':'BOTTOM';
       rows.push([name, component, label, side, kind, area]);
       if (rows.length > MAX_INDEX_ROWS) throw new Error('Bo vượt giới hạn đồng bộ; em chưa gửi dữ liệu.');
     }
@@ -87,7 +93,7 @@ export function compactNetRows(board: BoardData): NetRow[] {
   return rows;
 }
 
-function getSelected(): BridgeRecord | null {
+export function getSelected(): BridgeRecord | null {
   const board = boardStore.board;
   const selection = boardStore.selection;
   if (!board || selection.partIndex == null || selection.pinIndex == null) return null;
@@ -100,7 +106,7 @@ function getSelected(): BridgeRecord | null {
     component: part.name.trim(),
     pin: pinId,
     net: pin.net.trim(),
-    side: pin.side === 'top' ? 'TOP' : pin.side === 'bottom' ? 'BOTTOM' : 'UNKNOWN',
+    side: bridgeSide(pin.side, board.primarySide),
     source: 'boardripper-lite-user-selection'
   };
 }
