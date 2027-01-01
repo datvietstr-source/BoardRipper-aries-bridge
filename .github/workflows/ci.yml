@@ -32,12 +32,32 @@ jobs:
       - run: cd src/frontend && npx eslint .
       - run: cd src/frontend && npx tsc -b --noEmit
 
+  mcp-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          # The bridge suite imports TypeScript directly via module.registerHooks.
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/frontend/package-lock.json
+      - name: MCP bridge — HTTP 429, chunking and session revocation
+        run: node --test scripts/test-aries-bridge.mjs
+      - run: npm ci
+      - name: Aries bridge — pin sides and measurements
+        run: npm run test:unit -- src/aries-
+
   # NOT gated on lint-and-typecheck. It used to be, and when lint went red the
   # only visible failure was lint while this job and docker-build were silently
   # `skipped` — so the Docker build and smoke test stopped running entirely and
   # nobody noticed. Independent jobs surface independent breakage.
   frontend-tests:
-    runs-on: ubuntu-latest
+    # Playwright 1.58.2 has no Chromium dependency list for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
