@@ -11,6 +11,8 @@ import { measurementBoardFingerprint, rememberMeasurementBoard } from './aries-b
 
 const RECEIVER = 'https://tro-ly-phan-cung-ai-mcp.onrender.com';
 const SESSION_TTL_MS = 600_000;
+const REVOKE_PATH = '/bridge/selection?revoke=1';
+const RATE_RETRIES = 2;
 
 type BridgeRecord = {
   component: string;
@@ -116,6 +118,7 @@ export function getSelected(): BridgeRecord | null {
 class IndexUnavailable extends Error {}
 class TransientFailure extends Error {}
 class UnsupportedMode extends Error {}
+class SessionGone extends Error {}
 
 type Packet = { session_token: string; board_fingerprint: string; rows: NetRow[]; offset?: number; total?: number };
 
@@ -147,24 +150,54 @@ function indexPackets(token: string, signature: string, rows: NetRow[]): Packet[
   return packets;
 }
 
-async function postJson(path: string, payload: object): Promise<any> {
+class RateLimited extends Error {
+  retryMs: number;
+  constructor(response: Response, seconds: unknown) {
+    super('Đã hết lượt gửi MCP. Vui lòng chờ trước khi thử lại.');
+    const header = response.headers.get('Retry-After')?.trim();
+    const delay = header && /^\d+$/.test(header) ? Number(header) * 1000 :
+      header && header.endsWith('GMT') ? Date.parse(header) - Date.now() : NaN;
+    const fallback = typeof seconds === 'number' && seconds > 0 ? seconds * 1000 : 60_000;
+    this.retryMs = Math.max(1000, Number.isFinite(delay) ? delay : fallback);
+  }
+}
+
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+async function postJson(path: string, payload: object, signal: AbortSignal): Promise<any> {
   const response = await fetch(RECEIVER + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     credentials: 'omit',
     cache: 'no-store',
-    signal: AbortSignal.timeout(path === '/bridge/session' ? 85_000 : 25_000)
+    signal: AbortSignal.any([signal, AbortSignal.timeout(path === '/bridge/session' ? 85_000 : 25_000)])
   });
   const text = await response.text();
   if (!response.ok) {
-    let code: string | undefined;
-    try { code = JSON.parse(text)?.code; } catch { /* Proxy error without JSON. */ }
+    let error;
+    try { error = JSON.parse(text); } catch { /* Proxy error without JSON. */ }
+    const code = error?.code;
+    if (path === '/bridge/net-index' && code === 'NET_INDEX_CAPACITY')
+      throw new IndexUnavailable('Máy chủ đã đủ dung lượng đồng bộ.');
+    if (response.status === 429 || code === 'RATE_LIMIT')
+      throw new RateLimited(response, error?.retry_after_seconds);
+    if ((path === '/bridge/selection' || path === REVOKE_PATH) && code === 'SESSION_EXPIRED_OR_NOT_FOUND' && response.status === 404)
+      throw new SessionGone('Mã phiên đã hết hạn hoặc bị thu hồi.');
     if (path === '/bridge/session' && code === 'INVALID_SESSION_MODE')
       throw new UnsupportedMode('Máy chủ chưa hỗ trợ đồng bộ tự động.');
     if (path === '/bridge/net-index') {
       if (response.status === 413) throw new IndexUnavailable('Chỉ mục vượt dung lượng máy chủ.');
-      if (code === 'NET_INDEX_CAPACITY') throw new IndexUnavailable('Máy chủ đã đủ dung lượng đồng bộ.');
       if (response.status >= 500) throw new TransientFailure('Lỗi tạm thời khi gửi chỉ mục.');
       if (code === 'UNEXPECTED_CHUNK') throw new IndexUnavailable('Máy chủ không còn gói trước đó.');
       if (response.status === 400) throw new IndexUnavailable('Máy chủ từ chối dữ liệu chỉ mục.');
@@ -284,14 +317,17 @@ export function installAriesBridge(): void {
   panel.appendChild(closeBtn);
   document.body.appendChild(holder);
 
-  type Link = {
-    mode: Mode; token: string; expires: number; boardEpoch: number; signature: string;
-    published: boolean; ready: boolean; io: Promise<void>; lastSent: string;
+  type Operation = { controller: AbortController; expires: number };
+  type Link = Operation & {
+    mode: Mode; token: string; boardEpoch: number; signature: string;
+    sending: boolean; force: boolean; ready: boolean; io: Promise<void>; lastSent: string;
     summary: string; expiryTimer?: ReturnType<typeof setTimeout>;
   };
   let link: Link | null = null;
   let connecting = false;
-  let cancelled = false;
+  let operation: Operation | null = null;
+  let resumeAt = 0;
+  let generation = 0;
   let boardEpoch = 0;
   let lastBoard: Snapshot | null = null;
   type Prepared = { rows: NetRow[]; signature: string | null; indexError?: string };
@@ -346,17 +382,61 @@ export function installAriesBridge(): void {
   const keyFor = (record: BridgeRecord | null) => JSON.stringify(record);
   const live = (current: Link) =>
     link === current && current.boardEpoch === boardEpoch && Date.now() < current.expires;
-  const clearLink = (message: string, revoke = false) => {
+  // The IP budget is shared across sessions. Keep its cooldown across a
+  // reconnect, but never delay a terminal revocation behind a data upload.
+  async function request(op: Operation, path: string, payload: () => object, action: string, stopId?: number) {
+    const { signal } = op.controller;
+    const stopping = path === REVOKE_PATH;
+    let retryAt = stopping ? 0 : resumeAt;
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      const wait = retryAt - Date.now();
+      if (wait > 0) {
+        if (retryAt >= op.expires) throw new Error('Thời gian chờ vượt thời hạn phiên.');
+        const seconds = Math.max(1, Math.round(wait / 1000));
+        if (!stopping) status.textContent = `Hết lượt MCP. Chờ ${seconds} giây để ${action}.`;
+        else if (generation === stopId)
+          status.textContent = `Đã dừng gửi trên máy. Hết lượt thu hồi mã, sẽ thử lại sau ${seconds} giây.`;
+        await waitForRetry(wait, signal);
+      }
+      signal.throwIfAborted();
+      if (Date.now() >= op.expires) throw new Error('Đã hết thời gian chờ MCP.');
+      try {
+        return await postJson(path, payload(), signal);
+      } catch (e) {
+        signal.throwIfAborted();
+        if (!(e instanceof RateLimited)) throw e;
+        retryAt = Date.now() + e.retryMs + 100;
+        if (!stopping) resumeAt = retryAt;
+        if (attempt >= RATE_RETRIES) throw e;
+      }
+    }
+  }
+
+  async function revokeLink(old: Link, id: number, showResult: boolean) {
+    const op = { controller: new AbortController(), expires: old.expires };
+    const body = { session_token: old.token, board: null, selection: null };
+    let confirmed = false;
+    try {
+      const ack = await request(op, REVOKE_PATH, () => body, 'thu hồi mã', showResult ? id : undefined);
+      // Older receivers ignore the query and acknowledge the same terminal
+      // null/null payload with just status + received.
+      confirmed = ack?.status === 'OK' && ack.received === true && (ack.revoked === true || !('revoked' in ack));
+    } catch (e) {
+      confirmed = e instanceof SessionGone;
+    }
+    if (showResult && generation === id) status.textContent = confirmed
+      ? 'Đã ngừng chia sẻ. Máy chủ xác nhận mã phiên không còn hiệu lực.'
+      : 'Đã dừng gửi trên máy. Chưa xác nhận thu hồi, mã cũ có thể còn hiệu lực đến khi hết hạn.';
+  }
+  const clearLink = (message: string, revoke = false, showResult = false) => {
     const old = link;
+    const id = ++generation;
+    operation?.controller.abort();
+    operation = null;
     link = null;
     if (old?.expiryTimer) clearTimeout(old.expiryTimer);
-    if (revoke && old?.published && Date.now() < old.expires) {
-      // After pending writes, clear old context so an old code cannot resolve
-      // the old board as the active board when the viewer changed tabs.
-      void old.io.then(() => postJson('/bridge/selection', {
-        session_token: old.token, board: null, selection: null,
-      })).catch(() => {});
-    }
+    if (revoke && old && Date.now() < old.expires) void revokeLink(old, id, showResult);
     openBtn.textContent = 'Menu Trợ Lý';
     scope.textContent = limits;
     stopBtn.hidden = true;
@@ -364,14 +444,20 @@ export function installAriesBridge(): void {
     tokenCopyBtn.hidden = true;
     status.textContent = message;
   };
-  async function publishSelection(current: Link, state: Snapshot, downgrade = false) {
-    if (!state.board) throw new Error('Thiếu dấu nhận diện bo.');
-    current.published = true;
-    const ack = await postJson('/bridge/selection', {
-      session_token: current.token, selection: state.selection,
-      ...(downgrade ? { mode: 'selection_only' } : {}),
-      board: { ...state.board, fingerprint: current.signature },
-    });
+  async function publishSelection(current: Link, downgrade = false) {
+    let sent = '';
+    const ack = await request(current, '/bridge/selection', () => {
+      check(current);
+      const state = snapshot();
+      if (!state.board) throw new Error('Thiếu dấu nhận diện bo.');
+      sent = keyFor(state.selection);
+      current.force = false;
+      return {
+        session_token: current.token, selection: state.selection,
+        ...(downgrade ? { mode: 'selection_only' } : {}),
+        board: { ...state.board, fingerprint: current.signature },
+      };
+    }, downgrade ? 'chuyển sang chỉ chia sẻ chân' : 'gửi chân mới nhất');
     check(current);
     const expected = downgrade ? 'selection_only' : current.mode;
     if (ack?.status !== 'OK' || ack.received !== true || ack.mode !== expected ||
@@ -379,24 +465,28 @@ export function installAriesBridge(): void {
         (expected === 'selection_only' && ack.net_index_ready !== false && downgrade))
       throw new Error('Máy chủ chưa xác nhận bo và phạm vi chia sẻ.');
     current.mode = expected;
+    current.lastSent = sent;
   }
   // Serialize selections and coalesce queued clicks without recomputing or
   // resending the index. A new board is never uploaded under the old code.
   const send = (force = false) => {
     const current = link;
     if (!current?.ready || !live(current)) return;
+    current.force ||= force;
+    if (current.sending) return;
+    current.sending = true;
     current.io = current.io.then(async () => {
-      if (!live(current) || !current.ready) return;
-      const state = snapshot(), key = keyFor(state.selection);
-      if (!force && key === current.lastSent) return;
-      await publishSelection(current, state);
-      current.lastSent = key;
-      if (force) status.textContent = 'Đã gửi chân đang chọn.';
-    }).catch(() => {
-      // The write may have arrived even when its response was lost.
+      while (live(current) && (current.force || keyFor(getSelected()) !== current.lastSent)) {
+        await publishSelection(current);
+        if (live(current)) status.textContent = current.summary + ' Đã cập nhật lựa chọn trên MCP.';
+      }
+    }).catch(e => {
       current.lastSent = '';
-      if (live(current)) status.textContent = 'Chưa xác nhận thay đổi. MCP có thể còn chân cũ. Chọn lại chân hoặc ngừng chia sẻ.';
-    });
+      if (!live(current)) return;
+      if (e instanceof SessionGone) clearLink(e.message);
+      else status.textContent = (e instanceof RateLimited ? e.message + ' ' : '') +
+        'Chưa xác nhận thay đổi. MCP có thể còn chân cũ. Chọn lại chân hoặc ngừng chia sẻ.';
+    }).finally(() => { current.sending = false; });
   };
   const show = () => {
     const state = snapshot();
@@ -429,10 +519,11 @@ export function installAriesBridge(): void {
       for (let attempt = 0; ; attempt++) {
         check(current);
         try {
-          result = await postJson('/bridge/net-index', packet);
+          result = await request(current, '/bridge/net-index', () => packet, `gửi lại gói ${i + 1}/${packets.length}`);
           break;
         } catch (e) {
           check(current);
+          if (e instanceof RateLimited) throw new IndexUnavailable(e.message);
           if (!(e instanceof TypeError || e instanceof TransientFailure ||
                 (e instanceof Error && e.name === 'TimeoutError'))) throw e;
           if (attempt) throw new IndexUnavailable('Gửi chỉ mục bị gián đoạn.');
@@ -454,9 +545,8 @@ export function installAriesBridge(): void {
       check(current);
       const sending = snapshot();
       if (!sending.board || !sending.raw) throw new Error('Hãy mở file boardview trước.');
-      await publishSelection(current, sending);
+      await publishSelection(current);
       check(current);
-      current.lastSent = keyFor(sending.selection);
       if (current.mode === 'auto') {
         try {
           await upload(current, index.rows);
@@ -466,9 +556,7 @@ export function installAriesBridge(): void {
           if (!(e instanceof IndexUnavailable)) throw e;
           reason = e.message;
           status.textContent = reason + ' Đang chuyển sang chia sẻ chân đang chọn…';
-          const latest = snapshot();
-          await publishSelection(current, latest, true);
-          current.lastSent = keyFor(latest.selection);
+          await publishSelection(current, true);
         }
       }
       check(current);
@@ -487,7 +575,7 @@ export function installAriesBridge(): void {
       : 'Đang chia sẻ toàn bo và chân đang chọn.';
     token.textContent = 'Mã phiên: ' + current.token;
     tokenCopyBtn.hidden = false;
-    send(); // if the selected pin changed during indexing, propagate it now
+    if (keyFor(getSelected()) !== current.lastSent) send();
   }
   async function copySession(current: Link, reserved: ReturnType<typeof reserveSessionClipboard>) {
     check(current);
@@ -496,7 +584,7 @@ export function installAriesBridge(): void {
     if (!copied && live(current)) {
       try { await copyText(current.token); copied = true; } catch { /* manual button remains available */ }
     }
-    if (live(current)) status.textContent = current.summary +
+    if (live(current) && !current.sending) status.textContent = current.summary +
       (copied ? ' Đã sao chép mã phiên. Dán mã vào chat.' : ' Trình duyệt chưa cho tự sao chép. Bấm Sao chép mã phiên.');
   }
   openBtn.onclick = () => { panel.hidden = !panel.hidden; show(); };
@@ -510,8 +598,7 @@ export function installAriesBridge(): void {
     } catch { status.textContent = 'Trình duyệt không cho sao chép.'; }
   };
   stopBtn.onclick = () => {
-    cancelled = true;
-    clearLink('Đã dừng gửi. Mã cũ có thể còn hiệu lực đến khi hết hạn nếu mất kết nối.', true);
+    clearLink(link ? 'Đã dừng gửi trên máy. Đang thu hồi mã phiên…' : 'Đã hủy kết nối MCP.', true, true);
   };
   pairBtn.onclick = async () => {
     if (connecting) return;
@@ -520,27 +607,28 @@ export function installAriesBridge(): void {
     clearLink('Đang kết nối MCP…', true);
     const epoch = boardEpoch, reserved = reserveSessionClipboard();
     let current: Link | null = null;
-    cancelled = false;
+    const op = { controller: new AbortController(), expires: Date.now() + SESSION_TTL_MS };
+    operation = op;
     stopBtn.hidden = false;
     connecting = pairBtn.disabled = true;
     try {
       const local = prepared;
       local?.start();
       const index = await (local?.result ?? noIndex);
-      if (cancelled || epoch !== boardEpoch) return;
+      if (op.controller.signal.aborted || epoch !== boardEpoch) return;
       if (!index.signature) throw new Error('Chưa tạo được dấu nhận diện của bo.');
       let reason = index.indexError ?? '';
       let mode: Mode = reason ? 'selection_only' : 'auto';
       let data: Pairing;
       try {
-        data = await postJson('/bridge/session', { mode });
+        data = await request(op, '/bridge/session', () => ({ mode }), 'tạo phiên');
       } catch (e) {
-        if (cancelled || epoch !== boardEpoch || mode !== 'auto' || !(e instanceof UnsupportedMode)) throw e;
+        if (op.controller.signal.aborted || epoch !== boardEpoch || mode !== 'auto' || !(e instanceof UnsupportedMode)) throw e;
         reason = e.message;
         mode = 'selection_only';
-        data = await postJson('/bridge/session', { mode });
+        data = await request(op, '/bridge/session', () => ({ mode }), 'tạo phiên');
       }
-      if (cancelled || epoch !== boardEpoch) return;
+      if (op.controller.signal.aborted || epoch !== boardEpoch) return;
       if (data?.status !== 'OK' || typeof data.session_token !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(data.session_token)
           || !Number.isFinite(data.expires_seconds) || data.expires_seconds <= 0)
         throw new Error('Dữ liệu phiên không hợp lệ.');
@@ -553,7 +641,7 @@ export function installAriesBridge(): void {
       current = link = {
         mode, token: data.session_token, expires: Date.now() + ttl, boardEpoch: epoch,
         signature: index.signature,
-        published: false, ready: false, io: Promise.resolve(), lastSent: '', summary: '',
+        controller: op.controller, sending: false, force: false, ready: false, io: Promise.resolve(), lastSent: '', summary: '',
       };
       const expiresLink = current;
       current.expiryTimer = setTimeout(() => {
@@ -562,7 +650,7 @@ export function installAriesBridge(): void {
       await synchronize(current, index, reason);
       await copySession(current, reserved);
     } catch (e) {
-      if (cancelled || epoch !== boardEpoch || (current && !live(current))) return;
+      if (op.controller.signal.aborted || epoch !== boardEpoch || (current && !live(current))) return;
       const reason = e instanceof Error && e.name !== 'TypeError' ? e.message : 'Không kết nối được máy chủ.';
       clearLink('Chưa kết nối MCP. ' + reason + ' Bấm Kết nối MCP để thử lại.', true);
     } finally {

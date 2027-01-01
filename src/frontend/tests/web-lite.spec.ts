@@ -334,11 +334,25 @@ test('a board opened once reopens after a reload without asking for the folder',
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+// Match the current auto-mode handshake, including scope, identity and totals.
+function bridgeReply(endpoint: string, body: Record<string, unknown>, code: string) {
+  if (endpoint === '/bridge/session') return { status: 'OK', mode: 'auto', session_token: code,
+    expires_seconds: 600, board_context: true, net_index: true, net_index_chunks: true, measurement_links: true };
+  if (endpoint === '/bridge/net-index') {
+    const rows = body.rows as string[][];
+    return { status: 'OK', board_fingerprint: body.board_fingerprint, complete: true,
+      nets: new Set(rows.map(row => row[0])).size, pins: rows.length };
+  }
+  const board = body.board as { fingerprint: string } | null;
+  return { status: 'OK', received: true, mode: 'auto', board_fingerprint: board?.fingerprint,
+    net_index_ready: false, revoked: board === null };
+}
+
 // Regression: pairing a board is one visible user action. The test server only
 // sees a tiny, synthetic electrical index, never a fixture file or geometry.
 test('Aries MCP syncs and copies after one click, then does not share a different board', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  const code = 'fixture_session_never_real_001';
+  const code = 'fixture_session_never_real_001_test';
   const traffic: { path: string; data: Record<string, unknown> }[] = [];
   let allowIndex!: () => void;
   const indexGate = new Promise<void>(resolve => { allowIndex = resolve; });
@@ -349,9 +363,7 @@ test('Aries MCP syncs and copies after one click, then does not share a differen
     if (route.request().method() === 'OPTIONS') { await route.fulfill({ status: 204, headers }); return; }
     traffic.push({ path: endpoint, data: route.request().postDataJSON() });
     if (endpoint === '/bridge/net-index') await indexGate;
-    const json = endpoint === '/bridge/session'
-      ? { session_token: code, expires_seconds: 600, board_context: true, net_index: true, measurement_links: true }
-      : endpoint === '/bridge/net-index' ? { nets: 9, pins: 17 } : { ok: true };
+    const json = bridgeReply(endpoint, route.request().postDataJSON(), code);
     await route.fulfill({ json, headers });
   });
   const fixture = fs.readFileSync(TEST_BVR1);
@@ -383,7 +395,7 @@ test('Aries MCP syncs and copies after one click, then does not share a differen
   expect(sent.board_fingerprint).toMatch(/^[0-9a-f]{64}$/);
   expect(sent.rows).toEqual(expect.arrayContaining([expect.arrayContaining([expect.any(String),'U1'])]));
   allowIndex();
-  await expect(state).toContainText('Đã đồng bộ 9 net / 17 chân. Đã sao chép mã phiên.');
+  await expect(state).toContainText(/Đồng bộ 100%.*Đã sao chép mã phiên/);
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(code);
   await expect(page.getByRole('button', { name: 'Đồng bộ net/chân' })).not.toBeVisible();
   // Explicitly switching board ends this session; no automatic upload for a new tab.
@@ -394,7 +406,7 @@ test('Aries MCP syncs and copies after one click, then does not share a differen
   await expect(page.getByRole('button', { name: 'Sao chép mã phiên' })).not.toBeVisible();
 });
 
-test('Aries MCP does not copy failed sync and allows retry if clipboard is blocked', async ({ page }) => {
+test('Aries MCP retries a rate-limited packet with one button and blocked clipboard', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: {
       write: () => Promise.reject(new DOMException('blocked for test', 'NotAllowedError')),
@@ -410,10 +422,9 @@ test('Aries MCP does not copy failed sync and allows retry if clipboard is block
     if (route.request().method() === 'OPTIONS') { await route.fulfill({ status: 204, headers }); return; }
     const index = endpoint === '/bridge/net-index';
     const unsuccessful = index && ++attempt === 1;
-    const json = endpoint === '/bridge/session'
-      ? { session_token: 'fixture_for_denied_clipboard_002', expires_seconds: 600, board_context: true, net_index: true, measurement_links: true }
-      : index ? { nets: 4, pins: 12 } : { ok: true };
-    await route.fulfill({ status: unsuccessful ? 503 : 200, headers, json });
+    const json = unsuccessful ? { code: 'RATE_LIMIT', retry_after_seconds: 1 }
+      : bridgeReply(endpoint, route.request().postDataJSON(), 'fixture_for_denied_clipboard_002_test');
+    await route.fulfill({ status: unsuccessful ? 429 : 200, headers, json });
   });
   await page.goto('.');
   await page.getByTestId('file-input').setInputFiles(TEST_BVR1);
@@ -422,10 +433,10 @@ test('Aries MCP does not copy failed sync and allows retry if clipboard is block
   await expect(page.locator('#aries-bridge-root').locator('#panel')).toContainText('test-board.bvr');
   const copy = page.getByRole('button', { name: 'Sao chép mã phiên', exact: true });
   await page.getByRole('button', { name: 'Kết nối MCP', exact: true }).click();
-  await expect(state).toContainText('Chưa đồng bộ với MCP');
+  await expect(state).toContainText('Hết lượt MCP');
   await expect(copy).not.toBeVisible();
-  await page.getByRole('button', { name: 'Đồng bộ net/chân', exact: true }).click();
-  await expect(state).toContainText('Đã đồng bộ 4 net / 12 chân. Trình duyệt chưa cho tự sao chép.');
+  await expect(page.getByRole('button', { name: 'Kết nối MCP', exact: true })).toHaveCount(1);
+  await expect(state).toContainText(/Đồng bộ 100%.*Trình duyệt chưa cho tự sao chép/);
   await expect(copy).toBeVisible();
   expect(attempt).toBe(2);
 });

@@ -47,10 +47,27 @@ function setup(t, raw, options = {}) {
     selection: {}, subscribe(fn) { this.notify = fn; }, openBoardEntries: () => [],
   });
   let expire, mode, retries = 0;
-  t.mock.method(globalThis, 'setTimeout', fn => { expire = fn; return 1; });
+  let clock = Date.now();
+  const timers = new Map();
+  t.mock.method(Date, 'now', () => clock);
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+    if (ms === 600000) expire = fn;
+    else timers.set(fn, ms);
+    return fn;
+  });
+  t.mock.method(globalThis, 'clearTimeout', fn => timers.delete(fn));
+  const advance = async () => {
+    const [fn, ms] = timers.entries().next().value;
+    timers.delete(fn);
+    clock += ms;
+    fn();
+    await tick();
+  };
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const path = new URL(url).pathname, body = JSON.parse(init.body);
     calls.push({ path, body });
+    const forced = options.intercept?.(path, body, calls.length, new URL(url).search);
+    if (forced) return forced;
     if (path === '/bridge/session') {
       if (options.holdSession) await options.holdSession;
       if (options.oldServer && body.mode === 'auto')
@@ -83,7 +100,7 @@ function setup(t, raw, options = {}) {
   };
   installAriesBridge();
   click('open');
-  return { calls, find, click, select, expire: () => expire() };
+  return { calls, find, click, select, timers, advance, expire: () => expire() };
 }
 
 test('50,000 rows: one click, complete ordered packets, then only live selection', async t => {
@@ -313,4 +330,115 @@ test('stop while waiting for session creation sends no board data', async t => {
   await pending;
   assert.deepEqual(calls.map(c => c.path), ['/bridge/session']);
   assert.deepEqual(copies, []);
+});
+
+const limited = (seconds = '2') => Response.json({ code: 'RATE_LIMIT', retry_after_seconds: 7 },
+  { status: 429, headers: seconds ? { 'Retry-After': seconds } : {} });
+async function waiting({ timers }) {
+  for (let i = 0; i < 10000 && !timers.size; i++) await tick();
+  assert.equal(timers.size, 1);
+  return [...timers.values()][0];
+}
+
+for (const n of [1, 2, 4]) test('429 at request ' + n + ' retries only that request', async t => {
+  const env = setup(t, board(14001, 'V'), {
+    intercept: (_, __, i) => i === n ? limited(n === 2 ? '' : '2') : null,
+  });
+  const pending = env.click(connect);
+  assert.equal(await waiting(env), n === 2 ? 7100 : 2100);
+  assert.deepEqual(copies, []);
+  assert.equal(env.calls.length, n);
+  await env.advance();
+  await pending;
+  assert.deepEqual(env.calls[n - 1], env.calls[n]);
+  assert.equal(env.calls.length, 5);
+  assert.match(env.find('state').textContent, /100%/);
+  assert.deepEqual(copies, [token]);
+});
+
+test('generic proxy 429 waits a minute, stop aborts before session', async t => {
+  const env = setup(t, board(), { intercept: () => new Response('Busy', { status: 429 }) });
+  const pending = env.click(connect);
+  assert.equal(await waiting(env), 60100);
+  env.click('Ngừng chia sẻ');
+  await pending;
+  assert.equal(env.timers.size, 0);
+  assert.equal(env.calls.length, 1);
+  assert.deepEqual(copies, []);
+});
+
+test('bounded index retries wait again before an acknowledged downgrade', async t => {
+  const env = setup(t, board(), { intercept: path => path.endsWith('net-index') ? limited() : null });
+  const pending = env.click(connect);
+  for (let i = 0; i < 3; i++) {
+    await waiting(env);
+    assert.equal(env.calls.length, 3 + i);
+    assert.deepEqual(copies, []);
+    await env.advance();
+  }
+  await pending;
+  assert.equal(env.calls.at(-1).body.mode, 'selection_only');
+  assert.deepEqual(copies, [token]);
+  assert.match(env.find('scope').textContent, /Không tra cứu/);
+});
+
+test('429 on downgrade resamples the latest pin and waits for scope ACK', async t => {
+  const env = setup(t, board(), { capacity: true, intercept: (_, __, n) => n === 4 ? limited() : null });
+  const pending = env.click(connect);
+  await waiting(env);
+  await env.select(1);
+  assert.deepEqual(copies, []);
+  assert.equal(env.find('token').textContent, '');
+  await env.advance();
+  await pending;
+  assert.deepEqual(env.calls.slice(-2).map(c => c.body.mode), ['selection_only', 'selection_only']);
+  assert.equal(env.calls.at(-1).body.selection.pin, '2');
+  assert.deepEqual(copies, [token]);
+});
+
+test('coalesce force and automatic sends during rate limit, including clear', async t => {
+  const env = setup(t, board(), { intercept: (_, __, n) => n === 4 ? limited() : null });
+  await env.click(connect);
+  await env.select(0);
+  await waiting(env);
+  for (let i = 0; i < 50; i++) env.click('Gửi chân đã chọn');
+  await env.select(1);
+  await env.select(null);
+  assert.equal(env.calls.length, 4);
+  await env.advance();
+  assert.equal(env.calls.length, 5);
+  assert.equal(env.calls.at(-1).body.selection, null);
+  assert.ok(env.calls.at(-1).body.board);
+});
+
+for (const action of ['stop', 'revision', 'expiry']) test(action + ' cancels sleeping upload', async t => {
+  const env = setup(t, board(), { intercept: (_, __, n) => n === 3 ? limited() : null });
+  const pending = env.click(connect);
+  await waiting(env);
+  if (action === 'stop') env.click('Ngừng chia sẻ');
+  if (action === 'revision') { store.rawBoard = store.board = board(); store.notify(); }
+  if (action === 'expiry') env.expire();
+  await pending;
+  assert.equal(env.timers.size, 0);
+  assert.equal(env.calls.length, action === 'expiry' ? 3 : 4);
+  if (action !== 'expiry') assert.equal(env.calls.at(-1).body.board, null);
+  assert.deepEqual(copies, []);
+  assert.equal(env.find('token').textContent, '');
+});
+
+for (const succeeds of [true, false]) test('stop quota, confirmed=' + succeeds, async t => {
+  const env = setup(t, board(), { intercept: (_, __, n, query) =>
+    query === '?revoke=1' && (!succeeds || n === 4) ? limited() : null });
+  await env.click(connect);
+  env.click('Ngừng chia sẻ');
+  await waiting(env);
+  assert.equal(env.find('token').textContent, '');
+  await env.select(1);
+  await env.advance();
+  if (!succeeds) await env.advance();
+  assert.equal(env.timers.size, 0);
+  assert.equal(env.calls.length, succeeds ? 5 : 6);
+  for (const c of env.calls.slice(3))
+    assert.deepEqual(c.body, { session_token: token, board: null, selection: null });
+  assert.match(env.find('state').textContent, succeeds ? /Máy chủ xác nhận/ : /Chưa xác nhận/);
 });
